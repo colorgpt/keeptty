@@ -155,14 +155,19 @@ try {
       '',
     ].join('\n'),
   );
-  // Homebrew's Python (OpenSSL; 3.13+ verifies strictly) reads SSL_CERT_FILE.
-  const PY = fs.existsSync('/opt/homebrew/bin/python3') ? '/opt/homebrew/bin/python3' : 'python3';
+  // Homebrew's Python (OpenSSL; 3.13+ verifies strictly) reads SSL_CERT_FILE: /opt/homebrew on
+  // Apple Silicon, /usr/local on Intel. Apple's /usr/bin/python3 doesn't (it must fail closed, below).
+  const PY = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3'].find((p) => fs.existsSync(p));
   let before = api.reqs.length;
-  sh(k, `${PY} ${T}/client.py https://api.fake-openai.test/v1/echo ${O}/py1.json`);
-  await done('py1.json');
-  const py = JSON.parse(read('py1.json') || '{}');
-  hit = api.reqs.slice(before).find((x) => x.path === '/v1/echo');
-  check('Python (urllib, x-api-key header): real key to its own host, masked reply', py.code === 200 && hit?.x_api_key === REAL && py.body.includes(MASK) && !py.body.includes(REAL), `${PY} · HTTP ${py.code}`);
+  if (PY) {
+    sh(k, `${PY} ${T}/client.py https://api.fake-openai.test/v1/echo ${O}/py1.json`);
+    await done('py1.json');
+    const py = JSON.parse(read('py1.json') || '{}');
+    hit = api.reqs.slice(before).find((x) => x.path === '/v1/echo');
+    check('Python (urllib, x-api-key header): real key to its own host, masked reply', py.code === 200 && hit?.x_api_key === REAL && py.body.includes(MASK) && !py.body.includes(REAL), `${PY} · HTTP ${py.code}`);
+  } else {
+    check('Python (urllib, x-api-key header): real key to its own host (skipped: no Homebrew python3)', true);
+  }
   // Node (what Claude Code-style tools run on) trusts keeptty's CA through NODE_EXTRA_CA_CERTS.
   fs.writeFileSync(
     path.join(T, 'client.mjs'),
