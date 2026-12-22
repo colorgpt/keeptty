@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Unit tests
+        # Output goes through a file, so a stray child holding the pipe can't stall the step.
+        run: |
+          set +e
+          timeout 300 cargo test --release --locked > unit.log 2>&1
+          rc=$?
+          cat unit.log
+          echo "--- processes still running ---"
+          ps -eo pid,ppid,etime,args | grep -v -E "ps -eo|grep" | grep -i -E "keeptty|cargo|test|sleep|notify|xclip|caffeinate" || true
+          exit $rc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install zsh and tmux (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zsh tmux
+          # GitHub's runner leaves /usr/local group-writable, so zsh's compinit stops at
+          # an "insecure directories" question in every new shell. Fix the folders.
+          zsh -c 'autoload -U compaudit; compaudit' 2>/dev/null | xargs -r sudo chmod g-w,o-w
+          zsh -c 'autoload -U compaudit; compaudit && echo "compaudit: clean"'
+      - name: Install tmux (macOS)
+        if: runner.os == 'macOS'
+        run: command -v tmux || brew install tmux
+      - name: Test dependencies
+        working-directory: e2e
+        run: npm ci --no-audit --no-fund
+      - name: End-to-end, core
+        run: node e2e/e2e.mjs
+      - name: End-to-end, history
+        run: node e2e/history.mjs
+      - name: End-to-end, agent teams
+        run: node e2e/team.mjs
+      - name: End-to-end, M6
+        run: node e2e/m6.mjs
+      - name: End-to-end, Keyless
+        if: runner.os == 'macOS'
+        run: node e2e/keyless.mjs
+      - name: Keep the screen pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-out-${{ matrix.os }}
+          path: e2e/out
+          if-no-files-found: ignore

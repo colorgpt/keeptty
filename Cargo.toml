@@ -1,0 +1,45 @@
+[package]
+name = "keeptty"
+version = "0.1.0"
+edition = "2021"
+description = "A better tmux for coding agents: a daemon that never loses your sessions, and knows what every agent is doing."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/colorgpt/keeptty"
+readme = "README.md"
+keywords = ["tmux", "terminal", "multiplexer", "agents", "claude"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "keeptty"
+path = "src/main.rs"
+
+[dependencies]
+alacritty_terminal = "0.26"
+portable-pty = "0.9"
+crossbeam-channel = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+libc = "0.2"
+signal-hook = "0.3"
+uuid = { version = "1", features = ["v4"] }
+zstd = "0.13"
+sha2 = "0.10"
+base64 = "0.22"
+# Keyless (local relay that swaps stand-in keys for real ones)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+webpki-roots = "1"
+rustls-pki-types = { version = "1", features = ["std"] }
+getrandom = "0.2"
+# M6: settings file, and history encryption (ring is already built for rustls)
+toml = "0.8"
+ring = "0.17"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Keyless keeps real keys in the login Keychain.
+security-framework = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

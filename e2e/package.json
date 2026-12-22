@@ -1,0 +1,15 @@
+{
+  "name": "keeptty-e2e",
+  "private": true,
+  "version": "0.0.0",
+  "description": "End-to-end tests: drive `keeptty attach` in a headless terminal.",
+  "type": "module",
+  "scripts": {
+    "postinstall": "chmod +x node_modules/node-pty/prebuilds/*/spawn-helper 2>/dev/null || true"
+  },
+  "dependencies": {
+    "@xterm/addon-serialize": "^0.13.0",
+    "@xterm/headless": "^5.5.0",
+    "node-pty": "^1.0.0"
+  }
+}

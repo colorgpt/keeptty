@@ -1,0 +1,379 @@
+//! Coding agents in panes: which one is running, what state it's in, which conversation it
+//! holds, and the exact command that brings it back after a crash or reboot.
+//!
+//! A conversation id comes from four sources, best first:
+//! 1. Claude's own hooks (`SessionStart`), which also follow `/clear`;
+//! 2. the `--session-id` / `--resume` flag on the command line (keeptty's wrapper adds one);
+//! 3. an OSC 7577 resume report (Codex sends these);
+//! 4. a guess: the newest transcript in `~/.claude/projects/<folder>/` since the agent started.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Working,
+    Blocked,
+    Done,
+    Idle,
+    Error,
+}
+
+impl State {
+    pub fn label(self) -> &'static str {
+        match self {
+            State::Working => "working",
+            State::Blocked => "needs you",
+            State::Done => "done",
+            State::Idle => "idle",
+            State::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Agent {
+    pub kind: String,
+    pub pid: u32,
+    pub args: String,
+    pub cwd: String,
+    pub session_id: Option<String>,
+    pub id_source: String,
+    pub state: Option<State>,
+    /// True once the agent reported its state itself (hooks or OSC 7501); from then on
+    /// keeptty stops guessing from output activity.
+    pub explicit: bool,
+    pub since: Instant,
+    pub msg: Option<String>,
+    pub seen: bool,
+    pub first_seen: SystemTime,
+    pub children: Vec<String>,
+}
+
+impl Agent {
+    pub fn new(kind: &str, pid: u32, args: &str, cwd: &str) -> Agent {
+        let mut a = Agent {
+            kind: kind.into(),
+            pid,
+            args: args.into(),
+            cwd: cwd.into(),
+            session_id: None,
+            id_source: String::new(),
+            state: None,
+            explicit: false,
+            since: Instant::now(),
+            msg: None,
+            seen: true,
+            first_seen: SystemTime::now(),
+            children: vec![],
+        };
+        if let Some(id) = flag_session_id(args) {
+            a.session_id = Some(id);
+            a.id_source = "command line".into();
+        }
+        a
+    }
+
+    pub fn set_state(&mut self, s: Option<State>, msg: Option<String>) {
+        if self.state != s {
+            self.since = Instant::now();
+            self.seen = !matches!(s, Some(State::Blocked) | Some(State::Done) | Some(State::Error));
+        }
+        self.state = s;
+        self.msg = msg;
+    }
+
+    /// Waiting for the human: blocked (a question or permission) or finished its turn.
+    pub fn waiting(&self) -> bool {
+        matches!(self.state, Some(State::Blocked)) || (matches!(self.state, Some(State::Done) | Some(State::Error)) && !self.seen)
+    }
+}
+
+fn base(s: &str) -> &str {
+    s.rsplit('/').next().unwrap_or(s)
+}
+
+/// Which agent (if any) a command line is.
+pub fn detect(args: &str) -> Option<&'static str> {
+    let toks: Vec<&str> = args.split_whitespace().collect();
+    let mut i = 0;
+    if let Some(t) = toks.first() {
+        if matches!(base(t), "node" | "bun" | "deno") {
+            i = 1;
+        }
+    }
+    let prog = toks.get(i)?;
+    match base(prog) {
+        "claude" => Some("claude"),
+        "codex" => Some("codex"),
+        "gemini" => Some("gemini"),
+        "aider" => Some("aider"),
+        "opencode" => Some("opencode"),
+        "amp" => Some("amp"),
+        "goose" => Some("goose"),
+        "cursor-agent" => Some("cursor-agent"),
+        _ if prog.contains("claude-code") => Some("claude"),
+        _ if prog.contains("@openai/codex") => Some("codex"),
+        _ => None,
+    }
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// `--session-id <uuid>` or `--resume <uuid>` on a command line.
+pub fn flag_session_id(args: &str) -> Option<String> {
+    let toks: Vec<&str> = args.split_whitespace().collect();
+    for (i, t) in toks.iter().enumerate() {
+        for f in ["--session-id", "--resume", "-r"] {
+            if *t == f {
+                if let Some(v) = toks.get(i + 1).filter(|v| is_uuid(v)) {
+                    return Some(v.to_string());
+                }
+            } else if let Some(v) = t.strip_prefix(&format!("{f}=")) {
+                if is_uuid(v) {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+const CLAUDE_FLAGS: [&str; 7] =
+    ["--model", "--permission-mode", "--add-dir", "--agent", "--fallback-model", "--effort", "--mcp-config"];
+const CLAUDE_SWITCHES: [&str; 4] = ["--dangerously-skip-permissions", "--verbose", "--ide", "--chrome"];
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// The command that brings an agent back, keeping its important flags. A first prompt
+/// given on the command line is never re-sent.
+pub fn resume_command(kind: &str, args: &str, session_id: Option<&str>) -> Option<String> {
+    match kind {
+        "claude" => {
+            let toks: Vec<&str> = args.split_whitespace().collect();
+            let start = toks.iter().position(|t| base(t) == "claude" || t.contains("claude-code")).map_or(1, |i| i + 1);
+            let mut kept = String::new();
+            let mut i = start;
+            while i < toks.len() {
+                let t = toks[i];
+                if CLAUDE_SWITCHES.contains(&t) {
+                    kept += &format!(" {t}");
+                } else if CLAUDE_FLAGS.contains(&t) && i + 1 < toks.len() {
+                    kept += &format!(" {t} {}", shell_quote(toks[i + 1]));
+                    i += 1;
+                } else if let Some((f, _)) = t.split_once('=') {
+                    if CLAUDE_FLAGS.contains(&f) {
+                        kept += &format!(" {}", shell_quote(t));
+                    }
+                }
+                i += 1;
+            }
+            Some(match session_id {
+                Some(id) => format!("claude --resume {id}{kept}"),
+                None => format!("claude --continue{kept}"),
+            })
+        }
+        "codex" => Some("codex resume --last".into()),
+        _ => None,
+    }
+}
+
+pub fn resume_from_argv(argv: &[String]) -> String {
+    argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")
+}
+
+/// Guess Claude's conversation from its transcript files: the newest one in the
+/// agent's project folder that changed since the agent started.
+pub fn claude_session_from_files(cwd: &str, since: SystemTime, taken: &HashSet<String>) -> Option<String> {
+    let base = PathBuf::from(crate::shell::home()).join(".claude/projects");
+    let slugs: HashSet<String> = [
+        cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>(),
+        cwd.replace(['/', '.'], "-"),
+    ]
+    .into();
+    let cutoff = since.checked_sub(std::time::Duration::from_secs(5)).unwrap_or(UNIX_EPOCH);
+    let mut best: Option<(SystemTime, String)> = None;
+    for slug in slugs {
+        let Ok(rd) = std::fs::read_dir(base.join(slug)) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(id) = name.strip_suffix(".jsonl") else { continue };
+            if !is_uuid(id) || taken.contains(id) {
+                continue;
+            }
+            let Ok(m) = e.metadata().and_then(|m| m.modified()) else { continue };
+            if m >= cutoff && best.as_ref().is_none_or(|b| m > b.0) {
+                best = Some((m, id.to_string()));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// An OSC 7501 status report, parsed. `None` for malformed or unknown states.
+pub fn parse_7501(body: &str) -> Option<(Option<State>, Option<String>)> {
+    let mut state = None;
+    let mut msg = None;
+    let mut kind = None;
+    for pair in body.split(':') {
+        let Some((k, v)) = pair.split_once('=') else { continue };
+        match k.trim() {
+            "state" => state = Some(v.trim().to_string()),
+            "msg" => msg = b64(v.trim()),
+            "kind" => kind = Some(v.trim().to_string()),
+            _ => {}
+        }
+    }
+    let st = match state?.as_str() {
+        "working" => Some(State::Working),
+        "blocked" => Some(State::Blocked),
+        "done" => Some(State::Done),
+        "idle" => Some(State::Idle),
+        "error" => Some(State::Error),
+        "clear" => None,
+        _ => return None,
+    };
+    if msg.is_none() {
+        msg = kind.map(|k| match k.as_str() {
+            "permission" => "wants permission".to_string(),
+            "question" => "has a question".to_string(),
+            "auth" => "needs you to sign in".to_string(),
+            _ => k,
+        });
+    }
+    Some((st, msg))
+}
+
+fn b64(s: &str) -> Option<String> {
+    let e = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new().with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+    );
+    let bytes = e.decode(s).ok()?;
+    let t = String::from_utf8(bytes).ok()?;
+    if t.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(t)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Resume {
+    pub pid: u32,
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+}
+
+/// Checks an OSC 7577 report against this pane's token (SHA-256 of `body:token`), then
+/// parses it. Returns `Some(None)` for a valid "clear" report.
+pub fn parse_7577(body: &str, token: &str, last_time: u64) -> Option<(u64, Option<Resume>)> {
+    let idx = body.rfind(":mac=")?;
+    let (b, mac) = (&body[..idx], &body[idx + 5..]);
+    let digest = Sha256::digest(format!("{b}:{token}").as_bytes());
+    let hex: String = digest.iter().map(|x| format!("{x:02x}")).collect();
+    if hex != mac.trim() {
+        return None;
+    }
+    let (mut pid, mut time, mut argv, mut cwd, mut clear) = (0u32, 0u64, None, None, false);
+    for pair in b.split(':') {
+        let Some((k, v)) = pair.split_once('=') else { continue };
+        match k {
+            "pid" => pid = v.parse().ok()?,
+            "time" => time = v.parse().ok()?,
+            "argv" => argv = Some(v.split(',').map(|e| if e.is_empty() { Some(String::new()) } else { b64(e) }).collect::<Option<Vec<_>>>()?),
+            "cwd" => cwd = b64(v),
+            "clear" => clear = v == "1",
+            _ => {}
+        }
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    if pid == 0 || time.abs_diff(now) > 60 || time <= last_time {
+        return None;
+    }
+    if clear {
+        return Some((time, None));
+    }
+    let argv = argv.filter(|a| !a.is_empty() && !a[0].is_empty() && !a[0].starts_with('-'))?;
+    Some((time, Some(Resume { pid, argv, cwd })))
+}
+
+/// Turns a background process under an agent into a short label, e.g. `npm test`.
+/// Claude Code wraps tool commands as `zsh -c ... eval '<cmd>' ...`; this digs the
+/// command out.
+pub fn label_child(args: &str) -> Option<String> {
+    let s = if let Some(i) = args.find("eval '") {
+        let rest = &args[i + 6..];
+        rest.split('\'').next().unwrap_or(rest).to_string()
+    } else {
+        let b = args.split_whitespace().next().map(base).unwrap_or("");
+        // Skip helpers that agents always run (MCP servers, the agent's own workers).
+        if matches!(b, "zsh" | "bash" | "sh" | "caffeinate") || args.contains("mcp") || args.contains("claude") {
+            return None;
+        }
+        args.to_string()
+    };
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    Some(if s.chars().count() > 48 { format!("{}…", s.chars().take(47).collect::<String>()) } else { s.to_string() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_agents() {
+        assert_eq!(detect("/Users/a/.local/bin/claude --model opus"), Some("claude"));
+        assert_eq!(detect("node /tmp/fake/bin/claude"), Some("claude"));
+        assert_eq!(detect("codex resume --last"), Some("codex"));
+        assert_eq!(detect("vim notes.md"), None);
+    }
+
+    #[test]
+    fn resume_keeps_flags_and_drops_prompts() {
+        let a = "/x/claude --settings /h.json --session-id 0b6a5c8e-1b2c-4d3e-8f90-123456789abc --model opus fix the bug";
+        assert_eq!(flag_session_id(a).as_deref(), Some("0b6a5c8e-1b2c-4d3e-8f90-123456789abc"));
+        assert_eq!(
+            resume_command("claude", a, flag_session_id(a).as_deref()).unwrap(),
+            "claude --resume 0b6a5c8e-1b2c-4d3e-8f90-123456789abc --model opus"
+        );
+    }
+
+    #[test]
+    fn osc_7577_mac_matches_the_spec_example() {
+        // Check value from the spec: token dummy-token-replace-me, body pid=74877:time=1795543200:clear=1.
+        let digest = Sha256::digest(b"pid=74877:time=1795543200:clear=1:dummy-token-replace-me");
+        let hex: String = digest.iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(hex, "c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93");
+    }
+
+    #[test]
+    fn osc_7501() {
+        let (s, m) = parse_7501("state=blocked:kind=permission:msg=QnVpbGRpbmc").unwrap();
+        assert_eq!(s, Some(State::Blocked));
+        assert_eq!(m.as_deref(), Some("Building"));
+        assert!(parse_7501("state=dancing").is_none());
+    }
+
+    #[test]
+    fn labels_claude_tool_commands() {
+        let a = "/bin/zsh -c source /x/snap.sh && eval 'npm run dev' < /dev/null && pwd -P";
+        assert_eq!(label_child(a).as_deref(), Some("npm run dev"));
+    }
+}
