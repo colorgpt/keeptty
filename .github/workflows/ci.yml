@@ -45,8 +45,11 @@ jobs:
           # an "insecure directories" question in every new shell. Fix the folders.
           zsh -c 'autoload -U compaudit; compaudit' 2>/dev/null | xargs -r sudo chmod g-w,o-w
           zsh -c 'autoload -U compaudit; compaudit && echo "compaudit: clean"'
-      - name: Install tmux (macOS)
-        if: runner.os == 'macOS'
+      - name: Install tmux (Apple Silicon Mac)
+        # Only one team check uses a real tmux, and it skips itself without one. Homebrew has
+        # no ready-made tmux for Intel Macs any more, and building it takes too long.
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        timeout-minutes: 10
         run: command -v tmux || brew install tmux
       - name: Test dependencies
         working-directory: e2e
