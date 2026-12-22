@@ -224,7 +224,8 @@ try {
     return /--agent-id/.test(saved.panes[String(tester)]?.fg?.args || '');
   });
   process.kill(daemonPid(), 'SIGKILL');
-  await sleep(800);
+  // Wait until the old daemon is really gone, or the new window may reach it as it dies.
+  await w.waitFor(/lost the connection/, 3000);
   w.kill();
   w = win();
   s = await until(() => {

@@ -195,6 +195,8 @@ try {
   keeptty('send', '-t', `%${p3}`, 'echo just-before-the-crash', 'Enter');
   await sleep(300);
   process.kill(daemonPid(), 'SIGKILL');
+  // Wait until the old daemon is really gone, or the new window may reach it as it dies.
+  await w.waitFor(/lost the connection/, 3000);
   w.kill();
   w = win();
   await w.waitFor(/keeptty restored this pane/, 10000);
