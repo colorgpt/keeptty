@@ -24,9 +24,10 @@ jobs:
         run: cargo build --release --locked
       - name: Unit tests
         # Output goes through a file, so a stray child holding the pipe can't stall the step.
+        timeout-minutes: 5
         run: |
           set +e
-          timeout 300 cargo test --release --locked > unit.log 2>&1
+          cargo test --release --locked > unit.log 2>&1
           rc=$?
           cat unit.log
           echo "--- processes still running ---"
