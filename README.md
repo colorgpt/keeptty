@@ -1,10 +1,14 @@
 # keeptty
 
-**tmux, rebuilt for people who run many coding agents.**
+**tmux, rebuilt for people who run many coding agents.** [Website](https://www.colorgpt.io/keeptty)
+
+[![keeptty with three agents in one terminal; one of them is marked "needs you". Select to watch the 40 second demo.](https://www.colorgpt.io/keeptty/media/poster.jpg)](https://www.colorgpt.io/keeptty)
+
+*A 40 second demo, recorded with keeptty 0.1.0. The agents in it are scripted; keeptty is real.*
 
 keeptty is a terminal multiplexer for Claude Code, Codex, Gemini CLI, aider and friends. It runs inside the terminal you already use (iTerm2, Ghostty, kitty, WezTerm, Terminal.app, over SSH too) and keeps the tmux keys you know. What it adds:
 
-- **It never loses anything.** Every pane's output is journaled to disk as it arrives. After a crash, `kill -9` or a reboot, `keeptty` brings back your sessions, layouts, folders and full scrollback, and resumes each Claude Code conversation exactly, by its session id.
+- **It never loses anything.** Every pane's output is journaled to disk as it arrives. After a crash or `kill -9`, `keeptty` brings back your sessions, layouts, folders and full scrollback, and resumes each Claude Code conversation exactly, by its session id. (It's built to do the same after a reboot, but that hasn't been tested yet.)
 - **It knows what every agent is doing.** Working, done, or waiting for you, with the question it asked. `Ctrl-b Space` jumps to the agent that has waited longest.
 - **It remembers.** 30 days of every pane, encrypted on disk. `keeptty search` finds text across all panes and agent conversations; `Ctrl-b t` scrubs a pane's past like a video.
 - **Agents never hold your real API keys** (Keyless): they get stand-ins, and a local relay swaps in the real key only for the host it belongs to.
@@ -57,8 +61,8 @@ keeptty up
 
 | | tmux | keeptty |
 |---|---|---|
-| Scrollback after a crash or reboot | lost (plugins save every 15 min) | kept, journaled every second |
-| Claude Code conversations after a reboot | gone | each pane resumes its own, with its flags |
+| Scrollback after a crash | lost (plugins save every 15 min) | kept, journaled every second |
+| Claude Code conversations after a crash | gone | each pane resumes its own, with its flags |
 | Background work that was running | silently gone | listed, so you can start it again |
 | Which agent needs you | no idea | inbox with the question text, notifications |
 | Search everything, time travel | no | yes, 30 days, encrypted |

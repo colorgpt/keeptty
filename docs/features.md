@@ -27,7 +27,7 @@ Everything keeptty does, measured numbers, and its limits. The short version is 
 **Never loses history.**
 - Every byte a pane prints is appended to a journal on disk as it arrives, and fsynced every second.
 - Every minute (or 4 MB), a compressed checkpoint of the pane is written. Checkpoints are written to a temp file then renamed, so a half-written one is never used.
-- After a crash, `kill -9` or reboot, the next `keeptty` restores sessions, windows, layouts, each pane's folder and its full colored scrollback, plus a dim note saying what happened.
+- After a crash or `kill -9` (and by design after a reboot, though that isn't tested yet), the next `keeptty` restores sessions, windows, layouts, each pane's folder and its full colored scrollback, plus a dim note saying what happened.
 
 **Knows your agents.**
 - Detects Claude Code, Codex, Gemini, aider, opencode, amp, goose and cursor-agent in panes.
