@@ -98,6 +98,9 @@ pub struct Pane {
     pub last_output: Instant,
     /// A non-agent command that was running before a restore; `Ctrl-b r` runs it again.
     pub rerun: Option<String>,
+    /// What ran here before a restore, until something runs here again: a second crash right
+    /// after the first must not lose it.
+    pub restored: Option<(crate::persist::SavedFg, Option<crate::agent::Resume>)>,
     pub sel: Option<Sel>,
     pub scroll_mode: bool,
     /// OSC 7577 token for this pane, and the last resume report accepted from it.
@@ -157,6 +160,7 @@ impl Pane {
             fg: None,
             agent: None,
             pending_input: None,
+            restored: None,
             spawned_at: Instant::now(),
             first_output: None,
             last_output: Instant::now(),
@@ -306,9 +310,22 @@ impl Pane {
         }
     }
 
-    /// Feeds bytes without journaling (used when replaying saved history).
+    /// Feeds bytes without journaling (used when replaying saved history). Old output may ask
+    /// the terminal things ("what are you?"); nobody waits for those answers any more, and the
+    /// new shell would take them as typed.
     pub fn feed_quiet(&mut self, data: &[u8]) {
+        let waiting = self.take_events();
         self.parser.advance(&mut self.term, data);
+        *self.events.borrow_mut() = waiting;
+    }
+
+    /// The end of a replay: a program that was killed may have left a screen update open.
+    pub fn feed_ended(&mut self) {
+        if self.parser.sync_timeout().sync_timeout().is_some() {
+            let waiting = self.take_events();
+            self.parser.stop_sync(&mut self.term);
+            *self.events.borrow_mut() = waiting;
+        }
     }
 
     /// What a fresh terminal of this pane's size needs to look exactly like it: the main

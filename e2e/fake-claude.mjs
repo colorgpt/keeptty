@@ -7,7 +7,8 @@
 //   the same JSON on stdin that Claude Code sends.
 // Typing a line into it triggers events: "ask" (permission prompt), "work", "done",
 // "turn <prompt>", "bash <cmd>" and "edit <file> <text>" (a turn with tools, for undo),
-// "osc" (OSC 7501 status), "bg" (starts a background command like Claude's Bash tool).
+// "later <cmd>" (a tool call that stays in the background), "interrupted" (after Esc),
+// "query" (asks the terminal what it is), "osc" (OSC 7501 status), "bg" (starts a background command like Claude's Bash tool).
 // As an agent-team lead it drives tmux exactly the way Claude Code 2.1.104's TmuxBackend
 // does (same commands, same order): "team a b c" spawns teammates, "hide %N" / "show %N" /
 // "kill %N" manage their panes, "copy text" copies like Claude (tmux load-buffer -w -),
@@ -128,8 +129,22 @@ if (agentName) console.log(`teammate ${agentName} ready`);
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (l) => {
-  const cmd = l.trim();
-  if (cmd === 'ask') {
+  const cmd = l.replace(/\x1b\[\?[\d;]*c|\x1b/g, '').trim(); // without the terminal's answers, and Esc
+  if (cmd === 'query') {
+    process.stdout.write('\x1b[c\x1b[?u'); // asks the terminal what it is, like the real one
+    console.log('[asked the terminal]');
+  } else if (cmd === 'interrupted') {
+    // What the real one does when you press Esc: a line in its transcript, and no hook.
+    line({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] }, timestamp: new Date().toISOString() });
+    console.log('[interrupted]');
+  } else if (cmd.startsWith('later ')) {
+    // A Bash tool call with run_in_background.
+    const input = { command: cmd.slice(6), run_in_background: true };
+    hook('PreToolUse', { tool_name: 'Bash', tool_input: input });
+    spawn('/bin/sh', ['-c', input.command], { stdio: 'ignore', detached: true }).unref();
+    hook('PostToolUse', { tool_name: 'Bash', tool_input: input });
+    console.log('[left running]');
+  } else if (cmd === 'ask') {
     hook('Notification', { message: 'Claude needs your permission to use Bash' });
     console.log('[asked for permission]');
   } else if (cmd === 'work') {

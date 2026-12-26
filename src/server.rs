@@ -1218,6 +1218,7 @@ impl Server {
                         dirty = true;
                     }
                     p.fg = Some(Fg { pid: pr.pid, name, args: pr.args.clone() });
+                    p.restored = None;
                     match agent::detect(&pr.args) {
                         Some(kind) => {
                             let acwd = procinfo::cwd_of(pr.pid).unwrap_or_else(|| p.cwd.clone());
@@ -1270,6 +1271,12 @@ impl Server {
                 }
                 _ => {
                     if p.fg.take().is_some() {
+                        dirty = true;
+                    }
+                    // The command typed after a restore didn't start anything: give up on it.
+                    let offered = p.pending_input.is_some() || p.rerun.is_some();
+                    if p.restored.is_some() && !offered && p.spawned_at.elapsed() > Duration::from_secs(30) {
+                        p.restored = None;
                         dirty = true;
                     }
                     if p.agent.as_ref().is_some_and(|a| a.pid != 0) {
@@ -1350,6 +1357,7 @@ impl Server {
         if self.last_fast.elapsed() >= Duration::from_millis(250) {
             self.last_fast = Instant::now();
             self.guess_agent_states();
+            self.undo_interrupts();
             let expired = self.clients.values_mut().any(|c| {
                 let e = c.flash.as_ref().is_some_and(|f| f.1.elapsed() > Duration::from_secs(4));
                 if e {
@@ -1771,6 +1779,7 @@ impl Server {
                     state: a.and_then(|a| a.state),
                 }
             });
+            let old = p.restored.as_ref().filter(|_| fg.is_none());
             st.panes.insert(
                 id.to_string(),
                 SavedPane {
@@ -1778,8 +1787,8 @@ impl Server {
                     rows: p.rows,
                     cwd: p.cwd.clone(),
                     title: p.title.clone(),
-                    fg,
-                    resume: p.resume.clone(),
+                    resume: p.resume.clone().or_else(|| old.and_then(|o| o.1.clone())),
+                    fg: fg.or_else(|| old.map(|o| o.0.clone())),
                     label: p.label.clone(),
                     opts: p.opts.clone(),
                     uid: p.uid.clone(),
@@ -1877,6 +1886,8 @@ impl Server {
     fn restore_pane(&mut self, id: u32, sp: &SavedPane, saved_at: u64, auto_resume: bool) {
         let mut p = Pane::new(id, sp.cols, sp.rows, sp.cwd.clone());
         let (gen, bytes) = persist::replay(&mut p, &self.p.panes);
+        p.feed_ended();
+        p.restored = sp.fg.clone().map(|f| (f, sp.resume.clone()));
         p.title = sp.title.clone();
         p.label = sp.label.clone();
         p.opts = sp.opts.clone();
@@ -2106,7 +2117,7 @@ impl Server {
                 if let Some(a) = p.agent.as_mut() {
                     a.seen = true;
                 }
-                p.undo.typed = true;
+                p.undo.keys(&bytes);
                 p.write(&bytes);
                 (0, String::new())
             }

@@ -1,5 +1,30 @@
 # Changes
 
+## 0.2.1 (2026-12-26)
+
+Found by testing undo with real Claude Code sessions.
+
+**Fixed**
+
+- **After a crash, a conversation could fail to resume,** if the crash came soon after Claude had started. When keeptty brought a pane back, it replayed the old output, answered the questions Claude had once asked the terminal, and typed those answers into the new shell: the resume command became `6cclaude --resume …`. The conversation wasn't lost (`claude --resume` still had it), but you had to resume it yourself.
+- A second crash right after the first no longer loses which conversation ran in a pane.
+- A resumed Claude keeps its tool lists (`--allowedTools`, `--disallowedTools`, `--tools`), `--setting-sources` and `--strict-mcp-config`. Before, it came back without them.
+- Pressing Esc in Claude now ends the turn. Before, the pane stayed on "working", and what you edited yourself before your next prompt counted as the agent's work, so undo would have taken it back too.
+- `keeptty undo` could offer an old turn you had already undone, when something else had deleted the same files since.
+
+**Undo**
+
+- What changes between turns is now a step of its own, called "in between": your own edits, or a command the agent left running in the background. Before, no step held such changes, so files deleted by a background command couldn't be put back. Undo names the step and never touches it by itself: `keeptty undo 14` puts it back.
+
+**Update**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/colorgpt/keeptty/main/install.sh | sh
+keeptty upgrade
+```
+
+Your sessions and agents keep running.
+
 ## 0.2.0 (2026-12-26)
 
 **Undo what an agent did to your files.**

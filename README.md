@@ -80,7 +80,7 @@ keeptty up
 
 - **Agent inbox.** States come from Claude Code's hooks, OSC 7501/9/777 notifications, the bell, or output activity. Desktop notifications carry the question when nothing is attached.
 - **Exact resume.** Inside keeptty, `claude` gets a known `--session-id`. After a restore, each pane runs `claude --resume <id>` with the same model and permission flags. A first prompt typed on the command line is never re-sent.
-- **Undo.** Before and after every agent turn, keeptty copies the project (encrypted, 7 days, in its own folder; your git is never touched). `Ctrl-b u` or `keeptty undo` puts a turn back, or only the files you choose; `keeptty redo` takes that back. Files that changed again later are left alone. It covers files in the project folder, not databases, pushes or `node_modules`.
+- **Undo.** Before and after every agent turn, keeptty copies the project (encrypted, 7 days, in its own folder; your git is never touched). `Ctrl-b u` or `keeptty undo` puts a turn back, or only the files you choose; `keeptty redo` takes that back. Files that changed again later are left alone, and so are your own edits between turns. It covers files in the project folder, not databases, pushes or `node_modules`.
 - **History, search, time travel.** `keeptty search "migration"`, `Ctrl-b /` inside the app, `Ctrl-b t` to scrub back, `keeptty replay -t %3 --at 14:02`, `keeptty export` to an asciinema recording.
 - **Privacy.** History is encrypted at rest (ChaCha20-Poly1305, key in the macOS Keychain or a 0600 file). Known token formats are scrubbed from the archive. `keeptty history off -t %3` keeps nothing from one pane.
 - **Keyless.** `keeptty keyless add openai --host api.openai.com` stores the key and prints a stand-in. `keeptty new --keyless` gives agents only stand-ins; other hosts get 403; real keys echoed back are masked. See [docs/keyless.md](docs/keyless.md).
@@ -120,7 +120,7 @@ node e2e/keyless.mjs      # Keyless with FAKE keys and a local fake API
 node e2e/m6.mjs           # config, keeptty up, encryption, MCP, passthrough, live upgrade
 ```
 
-These run in a temporary HOME with their own keeptty server, make no API calls and never touch your own sessions. `real-claude.mjs`, `keyless-claude.mjs` and `mcp-claude.mjs` start your real Claude Code (they send no message). `real-team.mjs` runs a real agent team and costs about $1 in API usage, so it only runs with `KEEPTTY_PAID_OK=1`.
+These run in a temporary HOME with their own keeptty server, make no API calls and never touch your own sessions. `real-claude.mjs`, `keyless-claude.mjs` and `mcp-claude.mjs` start your real Claude Code (they send no message). `real-undo.mjs` (about $0.25 in API usage) and `real-team.mjs` (about $1) have real Claude Code do work, so they only run with `KEEPTTY_PAID_OK=1`.
 
 ## Contributing
 

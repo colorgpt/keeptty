@@ -1092,7 +1092,7 @@ impl Server {
                 if let Some(ag) = p.agent.as_mut() {
                     ag.seen = true;
                 }
-                p.undo.typed = true;
+                p.undo.keys(&bytes);
                 // A pane made a moment ago may not have its prompt yet; type once it does.
                 if !p.settled || p.pending_input.is_some() || !p.pending_keys.is_empty() {
                     p.pending_keys.extend_from_slice(&bytes);

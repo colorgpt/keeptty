@@ -20,13 +20,14 @@ use crate::input::Key;
 use crate::persist::now_ms;
 use crate::render::{Screen, A_BOLD, A_INV, C, RC};
 use crate::server::{Msg, Server};
-use crate::undo::{self, FileView, Pick, Report, Status, Store, TurnView, View, Who, HOLD_MS};
+use crate::undo::{self, FileView, Pick, Report, Status, Store, TurnView, View, Who, BETWEEN, HOLD_MS};
 
 pub enum Job {
     Prime,
     Begin(Who, u64),
-    /// Pane uid and id, files its edit tools wrote, and whether its turns are guessed.
-    End(String, u32, Vec<String>, bool),
+    /// Pane uid and id, files its edit tools wrote, commands it left running, and whether its
+    /// turns are guessed.
+    End(String, u32, Vec<String>, Vec<String>, bool),
     /// Show the project's steps to a client; the flag asks for a fresh look after an undo.
     View(u32),
     Since(u32, u64),
@@ -53,6 +54,12 @@ pub struct PaneUndo {
     pub open: bool,
     pub begun: bool,
     touched: Vec<String>,
+    /// Commands it started in the background in this turn.
+    left: Vec<String>,
+    /// Claude's transcript, which says when you interrupted it (it runs no hook for that).
+    transcript: Option<PathBuf>,
+    /// You pressed Esc or Ctrl-C while it worked.
+    interrupt: Option<(Instant, u64)>,
     prompt: String,
     /// You typed into the pane since the last turn started: the next one is a new request.
     pub typed: bool,
@@ -157,9 +164,9 @@ fn lane(home: PathBuf, root: PathBuf, rx: Receiver<Job>, tx: Sender<Msg>) {
                 }
                 Done::Begun(who.pane, r.err())
             }
-            Job::End(uid, pane, touched, guess) => {
+            Job::End(uid, pane, touched, left, guess) => {
                 let r = open().and_then(|mut s| {
-                    let t = s.end(&uid, &touched, guess).map_err(words)?;
+                    let t = s.end_with(&uid, &touched, &left, guess).map_err(words)?;
                     s.tidy(days);
                     Ok(t)
                 });
@@ -197,6 +204,35 @@ pub fn close_stale(home: &Path, started: u64) {
             for uid in open {
                 let _ = s.end(&uid, &[], false);
             }
+        }
+    }
+}
+
+/// Whether Claude's transcript says that you interrupted it, at `since` or later.
+fn interrupted(transcript: &Path, since: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(transcript) else { return false };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let mut tail = Vec::new();
+    if f.seek(SeekFrom::Start(len.saturating_sub(64 << 10))).is_err() || f.take(64 << 10).read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    String::from_utf8_lossy(&tail).lines().rev().filter(|l| l.contains("[Request interrupted by user")).any(|l| {
+        let v: Value = serde_json::from_str(l).unwrap_or(Value::Null);
+        // Not a mention of it: the whole message starts with these words.
+        let c = &v["message"]["content"];
+        let said = c.as_str().or(c[0]["text"].as_str()).is_some_and(|t| t.starts_with("[Request interrupted by user"));
+        said && v["type"] == "user" && v["timestamp"].as_str().and_then(crate::transcripts::iso_ms).is_some_and(|t| t + 1000 >= since)
+    })
+}
+
+impl PaneUndo {
+    /// Something was typed into the pane.
+    pub fn keys(&mut self, b: &[u8]) {
+        self.typed = true;
+        // Esc and Ctrl-C, also as terminals with the kitty keyboard protocol send them.
+        if matches!(b, b"\x1b" | b"\x03" | b"\x1b[27u" | b"\x1b[27;1u" | b"\x1b[99;5u") {
+            self.interrupt = Some((Instant::now(), now_ms()));
         }
     }
 }
@@ -276,13 +312,14 @@ impl Server {
     pub fn undo_end(&mut self, id: u32) {
         let Some(p) = self.panes.get_mut(&id) else { return };
         let touched = std::mem::take(&mut p.undo.touched);
+        let left = std::mem::take(&mut p.undo.left);
         p.undo.open = false;
         p.undo.begun = false;
         p.undo.synced = true;
         let uid = p.uid.clone();
         let guess = p.agent.as_ref().is_some_and(|a| !a.explicit);
         if let Some(root) = p.undo.root.clone() {
-            self.undo_job(&root, Job::End(uid, id, touched, guess));
+            self.undo_job(&root, Job::End(uid, id, touched, left, guess));
         }
     }
 
@@ -325,6 +362,12 @@ impl Server {
 
     /// Claude Code's hooks: the prompt, and the files its edit tools wrote.
     pub fn undo_hook(&mut self, id: u32, event: &str, data: &Value) {
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.undo.transcript = data["transcript_path"].as_str().map(PathBuf::from).or(p.undo.transcript.take());
+            if matches!(event, "UserPromptSubmit" | "Stop") {
+                p.undo.interrupt = None;
+            }
+        }
         match event {
             "UserPromptSubmit" => {
                 if self.panes.get(&id).is_some_and(|p| p.undo.open) {
@@ -332,6 +375,11 @@ impl Server {
                 }
                 if let Some(p) = self.panes.get_mut(&id) {
                     let s = data["prompt"].as_str().unwrap_or("");
+                    // Claude goes on by itself when a background command finishes.
+                    let s = match s.trim_start().strip_prefix("<task-notification>") {
+                        Some(x) => x.split_once("<summary>").and_then(|x| x.1.split_once("</summary>")).map_or("a background command finished", |x| x.0),
+                        None => s,
+                    };
                     p.undo.prompt = s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
                 }
                 self.undo_begin(id, true);
@@ -344,7 +392,38 @@ impl Server {
                     }
                 }
             }
+            "PostToolUse" if data["tool_input"]["run_in_background"] == true => {
+                if let (Some(c), Some(p)) = (data["tool_input"]["command"].as_str(), self.panes.get_mut(&id)) {
+                    if p.undo.left.len() < 10 {
+                        p.undo.left.push(c.split_whitespace().collect::<Vec<_>>().join(" "));
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// You interrupted Claude (Esc, Ctrl-C). It runs no hook then, so the turn would stay open
+    /// and take in your own edits until your next prompt; its transcript says it stopped.
+    pub fn undo_interrupts(&mut self) {
+        let mut stopped = vec![];
+        for p in self.panes.values_mut() {
+            let Some((at, ms)) = p.undo.interrupt else { continue };
+            let busy = p.agent.as_ref().is_some_and(|a| a.explicit && matches!(a.state, Some(State::Working | State::Blocked)));
+            if !busy || at.elapsed() > Duration::from_secs(30) {
+                p.undo.interrupt = None;
+            } else if p.undo.transcript.as_ref().is_some_and(|t| interrupted(t, ms)) {
+                p.undo.interrupt = None;
+                stopped.push(p.id);
+            }
+        }
+        for id in stopped {
+            eprintln!("[{}] pane %{id}: interrupted", now_ms());
+            if let Some(a) = self.panes.get_mut(&id).and_then(|p| p.agent.as_mut()) {
+                let before = a.waiting();
+                a.set_state(Some(State::Idle), None);
+                self.agent_changed(id, before);
+            }
         }
     }
 
@@ -396,6 +475,10 @@ impl Server {
                 b.busy = false;
                 match r {
                     Ok(v) => {
+                        if b.view.is_none() {
+                            // Start on the newest turn: `u` out of habit must not undo your own edits.
+                            b.sel = v.turns.iter().position(|t| t.kind != BETWEEN).unwrap_or(0);
+                        }
                         b.sel = b.sel.min(v.turns.len().saturating_sub(1));
                         b.view = Some(v);
                     }
@@ -406,7 +489,11 @@ impl Server {
                 let Some(b) = self.clients.get_mut(&cid).and_then(|c| c.undo.as_mut()) else { return };
                 b.busy = false;
                 match r {
-                    Ok(files) => b.files = Some(Files { n, since: true, ticks: files.iter().map(|f| f.pick).collect(), files, sel: 0 }),
+                    Ok(files) => {
+                        let beside = b.view.as_ref().and_then(|v| v.turns.iter().find(|t| t.n > n && t.kind == BETWEEN && t.files.iter().any(|f| f.status == Status::Ready)));
+                        b.note = beside.map(|t| format!("without what changed in between turns: that is step {}", t.n));
+                        b.files = Some(Files { n, since: true, ticks: files.iter().map(|f| f.pick).collect(), files, sel: 0 });
+                    }
                     Err(e) => b.note = Some(e),
                 }
             }
@@ -541,6 +628,9 @@ impl Server {
                 }
                 (Key::Char('d'), Some(t)) => job = Some(Job::Diff(cid, t.n, format!("step {} · {}", t.n, t.summary()), None)),
                 (Key::Char('b'), Some(t)) => job = Some(Job::Since(cid, t.n)),
+                (Key::Char('u'), Some(t)) if t.kind == BETWEEN && t.state() != "undone" => {
+                    b.note = Some("these may be your own edits: press Enter to look at the files, then u".into());
+                }
                 (Key::Char('u'), Some(t)) => {
                     if t.files.iter().any(|f| f.pick) {
                         job = Some(Job::Undo(cid, t.n, false, Pick::default()));
@@ -729,6 +819,7 @@ pub fn who(t: &TurnView) -> String {
     match t.kind.as_str() {
         "turn" => format!("{} %{}", t.agent, t.pane),
         "save" => "saved point".into(),
+        BETWEEN => "in between".into(),
         k => k.to_string(),
     }
 }
@@ -741,6 +832,8 @@ pub fn about(t: &TurnView) -> String {
             [a, .., b] => format!("of steps {a} to {b}"),
             [] => String::new(),
         },
+        BETWEEN if t.prompt.is_empty() => "your edits?".into(),
+        BETWEEN => format!("your edits, or `{}`?", t.prompt),
         _ if t.prompt.is_empty() => String::new(),
         _ => format!("“{}”", t.prompt),
     }

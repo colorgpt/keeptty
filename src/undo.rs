@@ -46,6 +46,8 @@ const FILE_CAP: u64 = 20 << 20;
 /// More files than this and undo is off for the folder.
 const MAX_FILES: usize = 300_000;
 const TMP: &str = ".keeptty-undo-";
+/// What changed over a longer time than this without a step isn't recorded as one.
+const GAP_MS: u64 = 7 * 86_400_000;
 
 /// Folders that a command can rebuild, and version control's own files.
 const SKIP_DIRS: [&str; 27] = [
@@ -90,9 +92,30 @@ pub struct Meta {
     pub files: u64,
     pub left_out: u64,
     swept_ms: u64,
+    /// The project as the last step left it, and when. What differs from it later, while no
+    /// agent is in a turn, changed in between.
+    seen: String,
+    seen_ms: u64,
+    /// Commands agents left running in the background.
+    running: Vec<Running>,
 }
 
-/// One step: an agent's turn (`turn`), a point you saved (`save`), an `undo` or a `redo`.
+/// A command an agent started in the background: it may change files after the turn.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(default)]
+struct Running {
+    ms: u64,
+    agent: String,
+    pane: u32,
+    cmd: String,
+}
+
+/// The kind of a step that holds what changed while no agent was in a turn: your own edits,
+/// or a command an agent left running. Undo never picks one by itself.
+pub const BETWEEN: &str = "between";
+
+/// One step: an agent's turn (`turn`), a point you saved (`save`), an `undo` or a `redo`, or
+/// what changed between turns (`BETWEEN`).
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 #[serde(default)]
 pub struct Turn {
@@ -836,6 +859,8 @@ impl Store {
     /// how many files did.
     fn finish(&mut self, t: &mut Turn, after: Hash, keep: bool) -> Result<usize> {
         t.end = Some(now_ms());
+        self.meta.seen = hex(&after);
+        self.meta.seen_ms = now_ms();
         t.after = Some(hex(&after));
         t.head_after = git_head(&self.root);
         let before = unhex(&t.before).ok_or_else(|| anyhow!("step {} is damaged", t.n))?;
@@ -849,7 +874,8 @@ impl Store {
             }
             return Ok(0);
         }
-        for c in changes.iter().take(300) {
+        // (A branch you switched may be thousands of files, and your next prompt waits for this.)
+        for c in changes.iter().take(if t.kind == BETWEEN { 50 } else { 300 }) {
             if let Some(s) = self.lines(c) {
                 t.stats.insert(show(&c.path), s);
             }
@@ -858,9 +884,52 @@ impl Store {
         Ok(changes.len())
     }
 
+    /// Copies the project. What changed since the last step, with no agent in a turn, becomes
+    /// a step of its own; when that is the newest step already, it grows.
+    fn look(&mut self) -> Result<Hash> {
+        let now = self.scan()?;
+        self.between(now)?;
+        Ok(now)
+    }
+
+    fn between(&mut self, now: Hash) -> Result<()> {
+        let turns = self.turns();
+        if turns.iter().any(|t| t.kind == "turn" && t.end.is_none()) {
+            return Ok(());
+        }
+        let seen = unhex(&self.meta.seen).filter(|_| self.meta.seen_ms + GAP_MS > now_ms());
+        let Some(seen) = seen else {
+            self.meta.seen = hex(&now);
+            self.meta.seen_ms = now_ms();
+            return Ok(());
+        };
+        if seen == now {
+            return Ok(());
+        }
+        let last = turns.last();
+        let mut t = match last.filter(|t| t.kind == BETWEEN && t.after.as_ref() == Some(&self.meta.seen)) {
+            Some(t) => t.clone(),
+            None => {
+                let mut t = self.new_turn(BETWEEN, seen);
+                t.start = self.meta.seen_ms;
+                t.head = last.and_then(|l| l.head_after.clone()).or(t.head);
+                t.agent = "you".into();
+                t
+            }
+        };
+        self.meta.running.retain(|r| r.ms + 86_400_000 > now_ms());
+        if let Some(r) = self.meta.running.last() {
+            t.agent = r.agent.clone();
+            t.pane = r.pane;
+            t.prompt = r.cmd.clone();
+        }
+        self.finish(&mut t, now, false)?;
+        self.save_meta()
+    }
+
     /// Before an agent starts: a first copy, so the one at your next prompt is quick.
     pub fn prime(&mut self) -> Result<()> {
-        self.scan()?;
+        self.look()?;
         self.save_meta()
     }
 
@@ -887,6 +956,9 @@ impl Store {
                 false => t.after.as_deref() == Some(&hex(&now)) && turns.last().is_some_and(|l| l.n == t.n),
             };
             if let Some(mut t) = last.filter(goes_on) {
+                for b in turns.iter().filter(|b| b.n > t.n && b.kind == BETWEEN) {
+                    let _ = fs::remove_file(self.turn_path(b.n));
+                }
                 t.end = None;
                 t.after = None;
                 self.save_turn(&t)?;
@@ -894,6 +966,7 @@ impl Store {
                 return Ok(t.n);
             }
         }
+        self.between(now)?;
         let mut t = self.new_turn("turn", now);
         t.uid = who.uid.clone();
         t.pane = who.pane;
@@ -910,6 +983,11 @@ impl Store {
 
     /// The agent finished its turn. Returns the step and how many files changed, if any did.
     pub fn end(&mut self, uid: &str, touched: &[String], guess: bool) -> Result<Option<TurnView>> {
+        self.end_with(uid, touched, &[], guess)
+    }
+
+    /// `end`, with the commands the agent left running.
+    pub fn end_with(&mut self, uid: &str, touched: &[String], left: &[String], guess: bool) -> Result<Option<TurnView>> {
         let turns = self.turns();
         let Some(mut t) = turns.into_iter().rev().find(|t| t.uid == uid && t.end.is_none() && t.kind == "turn") else { return Ok(None) };
         let now = self.scan()?;
@@ -919,6 +997,11 @@ impl Store {
                 t.touched.push(p);
             }
         }
+        for cmd in left {
+            self.meta.running.push(Running { ms: now_ms(), agent: t.agent.clone(), pane: t.pane, cmd: cmd.chars().take(200).collect() });
+        }
+        let extra = self.meta.running.len().saturating_sub(10);
+        self.meta.running.drain(..extra);
         let n = self.finish(&mut t, now, guess)?;
         self.save_meta()?;
         if n == 0 {
@@ -931,7 +1014,7 @@ impl Store {
     /// A point you can go back to. The step holds everything that changes from here on, until
     /// your next one.
     pub fn save(&mut self, label: &str) -> Result<u64> {
-        let now = self.scan()?;
+        let now = self.look()?;
         for mut t in self.turns().into_iter().filter(|t| t.kind == "save" && t.end.is_none()) {
             self.finish(&mut t, now, false)?;
         }
@@ -947,7 +1030,7 @@ impl Store {
 
     /// The newest `limit` steps, newest first, compared with the files as they are now.
     pub fn view(&mut self, limit: usize) -> Result<View> {
-        let now = self.scan()?;
+        let now = self.look()?;
         let turns = self.turns();
         let mut out = Vec::new();
         for t in turns.iter().rev() {
@@ -968,6 +1051,11 @@ impl Store {
     fn view_turn(&mut self, t: &Turn, all: &[Turn], now: &Hash) -> Result<TurnView> {
         let files = self.files(std::slice::from_ref(t), all, now)?;
         let mut notes = Vec::new();
+        if t.kind == BETWEEN && t.prompt.is_empty() {
+            notes.push("no agent was in a turn: these may be your own edits".into());
+        } else if t.kind == BETWEEN {
+            notes.push(format!("these may be your own edits, or the work of `{}`, which {} in %{} left running", t.prompt, t.agent, t.pane));
+        }
         for o in overlapping(t, all) {
             let s = format!("{} in %{} worked here at the same time (step {})", o.agent, o.pane, o.n);
             if !notes.contains(&s) {
@@ -1175,35 +1263,45 @@ impl Store {
     }
 
     fn newest_of(&mut self, kinds: &[&str], by: &str) -> Result<Option<u64>> {
-        let now = self.scan()?;
+        let now = self.look()?;
         let all = self.turns();
         // Steps already reversed once: whatever is left of them was left on purpose.
         let done: HashSet<u64> = all.iter().filter(|t| t.kind == by).flat_map(|t| t.of.clone()).collect();
-        for t in all.iter().rev().filter(|t| kinds.contains(&t.kind.as_str())) {
+        // Files something changed after the step being looked at. An undone step can look not
+        // undone again: a later step deleted the same file. That one is meant then, not this.
+        let mut later: HashSet<Vec<u8>> = HashSet::new();
+        for t in all.iter().rev() {
+            let wanted = kinds.contains(&t.kind.as_str());
+            if !wanted && t.kind != BETWEEN {
+                continue;
+            }
             let f = self.files(std::slice::from_ref(t), &all, &now)?;
+            let undone = done.contains(&t.n);
             let left = f.iter().any(|f| matches!(f.status, Status::Ready | Status::Later));
-            if f.iter().any(|f| f.pick) || (left && !done.contains(&t.n)) {
+            if wanted && (f.iter().any(|f| f.pick && !(undone && later.contains(&f.raw))) || (left && !undone)) {
                 return Ok(Some(t.n));
             }
+            later.extend(f.into_iter().map(|f| f.raw));
         }
         Ok(None)
     }
 
-    /// The steps from `n` on. A point you saved already covers everything after it.
+    /// The steps from `n` on. A point you saved already covers everything after it. What changed
+    /// between turns isn't in it: that may be your own work.
     fn steps(all: &[Turn], n: u64, since: bool) -> Result<Vec<Turn>> {
         let Some(first) = all.iter().find(|t| t.n == n) else { bail!("there is no step {n} (see: keeptty undo list)") };
         let mut set = vec![first.clone()];
         if since && first.kind == "save" {
             set[0].after = None;
         } else if since {
-            set.extend(all.iter().filter(|t| t.n > n && t.kind != "save").cloned());
+            set.extend(all.iter().filter(|t| t.n > n && t.kind != "save" && t.kind != BETWEEN).cloned());
         }
         Ok(set)
     }
 
     /// Everything from step `n` on, as one change.
     pub fn since(&mut self, n: u64) -> Result<Vec<FileView>> {
-        let now = self.scan()?;
+        let now = self.look()?;
         let all = self.turns();
         let set = Self::steps(&all, n, true)?;
         self.files(&set, &all, &now)
@@ -1224,7 +1322,7 @@ impl Store {
     }
 
     fn reverse(&mut self, n: u64, since: bool, pick: &Pick, kind: &str) -> Result<Report> {
-        let now = self.scan()?;
+        let now = self.look()?;
         let all = self.turns();
         let set = Self::steps(&all, n, since)?;
         let target = unhex(&set[0].before).ok_or_else(|| anyhow!("step {n} is damaged"))?;
@@ -1411,6 +1509,9 @@ impl Store {
                 let _ = fs::remove_file(self.turn_path(t.n));
             }
         }
+        if self.meta.seen_ms < cutoff {
+            self.meta.seen.clear();
+        }
         self.sweep()
     }
 
@@ -1457,6 +1558,9 @@ impl Store {
                 self.index.clear();
                 let _ = fs::remove_file(self.dir.join("index"));
             }
+        }
+        if unhex(&self.meta.seen).is_none_or(|h| self.mark(h, &mut keep).is_err()) {
+            self.meta.seen.clear();
         }
         for t in self.turns() {
             for h in [Some(t.before.as_str()), t.after.as_deref()].into_iter().flatten() {
@@ -2177,6 +2281,103 @@ mod tests {
         assert_ne!(l.begin("p", true), n);
         let v = l.open().view(10).unwrap();
         assert!(v.turns.iter().any(|t| t.n == n && t.end.is_some() && t.files.len() == 1));
+    }
+
+    #[test]
+    fn what_changes_between_turns_is_a_step_of_its_own() {
+        let l = Lab::new("between");
+        for f in ["a", "cart/x", "cart/y", "mine"] {
+            l.write(f, "1");
+        }
+        let t1 = l.turn("p", |l| l.write("a", "2"));
+        // The next turn starts a command in the background and ends; the command goes on.
+        let t2 = l.begin("p", true);
+        assert!(l.open().end_with("p", &[], &["node late.mjs".into()], false).unwrap().is_none());
+        l.rm("cart");
+        l.write("late", "x");
+        let start = l.all();
+        let v = l.open().view(10).unwrap().turns;
+        let (b, t) = (&v[0], &v[1]);
+        assert_eq!((b.kind.as_str(), t.n), (BETWEEN, t1.n));
+        assert_ne!(b.n, t2);
+        assert_eq!(b.files.iter().map(|f| (f.change, f.path.as_str())).collect::<Vec<_>>(), [('D', "cart/x"), ('D', "cart/y"), ('A', "late")]);
+        assert!(b.notes[0].contains("your own edits") && b.notes[0].contains("`node late.mjs`, which claude in %1 left running"), "{:?}", b.notes);
+        // It grows while nothing else happens, and stays one step.
+        l.write("mine", "2");
+        let v = l.open().view(10).unwrap().turns;
+        assert_eq!((v.len(), v[0].n, v[0].files.len()), (2, b.n, 4));
+        // Never picked by itself: plain undo means the agent's turn, and so does "since".
+        assert_eq!(l.open().newest().unwrap(), Some(t1.n));
+        l.open().undo(t1.n, true, &Pick::default()).unwrap();
+        assert_eq!((l.read("a").as_deref(), l.read("cart/x"), l.read("mine").as_deref()), (Some("1"), None, Some("2")));
+        assert_eq!(l.open().newest().unwrap(), None);
+        // Named, it goes back; and that can be redone.
+        let only = Pick { paths: Some([b"cart".to_vec(), b"late".to_vec()].into()), all: false };
+        let r = l.open().undo(b.n, false, &only).unwrap();
+        assert_eq!((r.put_back.len(), r.removed.len()), (2, 1));
+        assert_eq!((l.read("cart/x").as_deref(), l.read("late"), l.read("mine").as_deref()), (Some("1"), None, Some("2")));
+        l.open().redo(&Pick::default()).unwrap();
+        l.open().redo(&Pick::default()).unwrap();
+        l.write("mine", "1");
+        assert_eq!(l.all(), start);
+    }
+
+    #[test]
+    fn an_undone_step_isnt_meant_when_something_else_did_the_same_later() {
+        let l = Lab::new("again");
+        l.write("a", "old");
+        l.write("b", "1");
+        let t1 = l.turn("p", |l| {
+            l.rm("a");
+            l.write("b", "2");
+        });
+        // Partly undone: plain undo still means the rest of it.
+        let only = Pick { paths: Some([b"a".to_vec()].into()), all: false };
+        l.open().undo(t1.n, false, &only).unwrap();
+        assert_eq!(l.open().newest().unwrap(), Some(t1.n));
+        l.open().undo(t1.n, false, &Pick::default()).unwrap();
+        assert_eq!(l.open().newest().unwrap(), None);
+        l.write("a", "newer, by me");
+        l.open().view(1).unwrap();
+        l.turn("q", |l| l.write("c", "x"));
+        l.rm("a"); // by nobody's turn
+        assert_ne!(l.open().newest().unwrap(), Some(t1.n));
+        let t = l.open().newest().unwrap().unwrap();
+        l.open().undo(t, false, &Pick::default()).unwrap();
+        assert_eq!(l.open().newest().unwrap(), None, "the old version of `a` must not come back by itself");
+        // Redone, it counts again.
+        l.open().redo(&Pick::default()).unwrap();
+        assert_eq!(l.open().newest().unwrap(), Some(t));
+    }
+
+    #[test]
+    fn between_turns_only_when_no_agent_is_in_one() {
+        let l = Lab::new("between2");
+        l.write("a", "1");
+        l.begin("p", true);
+        l.write("a", "2");
+        assert_eq!(l.open().view(10).unwrap().turns.len(), 1, "a running turn holds its own changes");
+        l.begin("q", true);
+        l.end("p", &[]).unwrap();
+        l.write("a", "3");
+        assert!(l.open().view(10).unwrap().turns.iter().all(|t| t.kind == "turn"), "q is still at work");
+        l.end("q", &[]).unwrap();
+        // Changed and changed back: nothing to show.
+        l.write("a", "4");
+        assert_eq!(l.open().view(10).unwrap().turns[0].kind, BETWEEN);
+        l.write("a", "3");
+        assert!(l.open().view(10).unwrap().turns.iter().all(|t| t.kind == "turn"));
+        // The next turn holds only its own change, and tidying up keeps what is needed.
+        l.write("a", "5");
+        l.write("b", "mine");
+        l.open().prune(7).unwrap();
+        let t = l.turn("p", |l| l.write("a", "6"));
+        assert_eq!(t.files.len(), 1);
+        let v = l.open().view(10).unwrap().turns;
+        assert_eq!((v[1].kind.as_str(), v[1].files.len()), (BETWEEN, 2));
+        l.open().undo(t.n, false, &Pick::default()).unwrap();
+        l.open().undo(v[1].n, false, &Pick::default()).unwrap();
+        assert_eq!((l.read("a").as_deref(), l.read("b")), (Some("3"), None));
     }
 
     #[test]

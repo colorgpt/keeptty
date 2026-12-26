@@ -35,7 +35,7 @@ Everything keeptty does, measured numbers, and its limits. The short version is 
   - a known `--session-id`;
   - keeptty's hooks, passed via `--settings` (your `~/.claude/settings.json` is never touched).
 
-  So keeptty knows each pane's conversation, follows `/clear`, and after a restore runs `claude --resume <that id>` with the same `--model`, `--permission-mode` and similar flags. A first prompt typed on the command line is never re-sent.
+  So keeptty knows each pane's conversation, follows `/clear`, and after a restore runs `claude --resume <that id>` with the same `--model`, `--permission-mode`, tool lists (`--allowedTools`, `--disallowedTools`, `--tools`) and similar flags. A first prompt typed on the command line is never re-sent.
 - **Lost background work.** keeptty lists what was running under Claude when it stopped (for example `vite --port 5173`). Claude's own resume drops this silently.
 - **Agent states.** Each agent is shown as working, needs you or done. The signal comes from:
   - Claude's hooks;
@@ -69,6 +69,8 @@ Everything keeptty does, measured numbers, and its limits. The short version is 
 - **The same in any shell:** `keeptty undo` (shows the newest turn, then asks), `keeptty undo 12 src/app.ts`, `keeptty undo --since 12`, `keeptty undo list`, `keeptty undo show 12`, `keeptty redo`. It works without the daemon, also after a crash in the middle of a turn. `keeptty undo save "before the refactor"` marks a point of your own.
 - **Any agent.** Claude Code reports its turns through its hooks. For agents that report nothing, keeptty goes by their output: a turn starts when you press keys and the agent starts printing.
 - **It doesn't overwrite newer work.** A file that changed again after the turn stays as it is, and undo says so (`--all` includes it). With two agents in one folder, a file that may be the other agent's isn't picked for you. Undo checks its copies before it touches anything, and an undo can itself be undone.
+- **What changes between turns is a step of its own,** called "in between": your own edits, or a command the agent left running in the background, which may delete files after the turn has ended. keeptty names that command. Undo never touches such a step by itself; `keeptty undo 14`, or `Enter` on it in `Ctrl-b u`, puts it back.
+- **Esc ends the turn.** When you interrupt Claude, what you change afterwards isn't counted as its work.
 - **The first tool of a turn waits for the copy**, never longer than about 4 seconds. On a project of 594 files (18 MB) the first copy took 0.15 s and later ones 0.03 s. On one of 51,517 files, 18 s once and then about 1 s.
 - **Where the copies are:** in keeptty's own folder, encrypted like history, for 7 days, up to 2 GB for all projects together. `keeptty undo status` shows them, `keeptty undo forget` deletes a project's. Settings: `[undo]` with `keep`, `days`, `max_mb`, `skip`. `keeptty history off` for a pane turns its undo off too.
 
@@ -141,7 +143,8 @@ All numbers come from `e2e/e2e.mjs` and a side-by-side run against tmux on an is
   - No undo in your home folder itself, or for more than 300,000 files.
   - The agent isn't told. Tell it that you undid its work, or it will go on as if its files were there.
   - If you edit files yourself while an agent works in the same folder, your edits count as part of its turn. Look at the list before you press `u`, or choose files.
-  - Tested with scripted agents, not yet with a long real Claude Code or Codex session.
+  - A command an agent left running that changes files during a *later* turn counts as part of that turn.
+  - Tested with scripted agents and with short real Claude Code sessions (2.1.104: `rm -rf`, edits, a generator script, a subagent, a background command, Esc, a crash in the middle of a turn). Not yet with a session of many hours, or with the real Codex.
 - **Time travel shows the past as it was when you opened it**; new output after that appears when you go back to live. It replays one segment at a time, so a jump into a busy minute can take a moment.
 - **Usage needs the transcripts on this computer.** A pane's context % needs keeptty to know its conversation: exact for Claude started in a keeptty pane; otherwise only when it's the one agent of its kind in that folder. Cost is an estimate, not your bill.
 - Searching is a plain scan of the compressed index: fast for weeks of normal use, slower near the 2 GB limit. A real index is later work.

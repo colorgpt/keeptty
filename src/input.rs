@@ -378,7 +378,7 @@ impl Server {
                 self.dirty_render = true;
             }
         }
-        p.undo.typed = true;
+        p.undo.keys(tok);
         let kitty = (p.term.mode().bits() >> 18) & 0x1f;
         match (kitty, legacy_key(tok)) {
             (0, Some(b)) => p.write(&b),

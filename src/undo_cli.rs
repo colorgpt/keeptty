@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::history::fmt_ago;
 use crate::persist::now_ms;
-use crate::undo::{self, FileView, Pick, Status, Store, TurnView};
+use crate::undo::{self, FileView, Pick, Status, Store, TurnView, BETWEEN};
 use crate::undo_ui::{about, report_line, who};
 
 const HELP: &str = "keeptty undo: put back what an agent's turn changed, whatever changed it (edits, rm, mv, scripts)
@@ -32,6 +32,9 @@ const HELP: &str = "keeptty undo: put back what an agent's turn changed, whateve
   -C dir  another project
 
 In keeptty: Ctrl-b u.
+
+A step called \"in between\" is what changed while no agent was in a turn: your own edits, or a
+command an agent left running. Undo only touches it when you name it.
 
 What it can't do: databases on a server, git commits and pushes, sent mail, anything outside
 the project folder. node_modules, build folders and very big files aren't copied; undo leaves
@@ -145,6 +148,14 @@ fn print_file(f: &FileView, mark: &str) {
     let lines = f.lines.map(|(a, d)| format!("  +{a} -{d}")).unwrap_or_default();
     let note = if f.note.is_empty() { String::new() } else { format!("  ({})", f.note) };
     println!("  {mark}{word} {}{}", f.path, paint(&format!("{lines}{note}"), "90"));
+}
+
+/// What changed between turns after step `n`, and is still there: undo leaves it out. Worth a
+/// word when an agent left a command running; otherwise it's just your own work (`any`).
+fn beside(turns: &[TurnView], n: u64, any: bool) -> Option<String> {
+    let t = turns.iter().find(|t| t.n > n && t.kind == BETWEEN && (any || !t.prompt.is_empty()) && t.files.iter().any(|f| f.status == Status::Ready))?;
+    let why = t.notes.first().map(|n| format!(" ({n})")).unwrap_or_default();
+    Some(format!("step {} changed {} in between turns{why}. To put that back: keeptty undo {}", t.n, t.summary(), t.n))
 }
 
 fn headline(t: &TurnView, now: u64) -> String {
@@ -298,10 +309,13 @@ pub fn run(args: &[String]) -> Result<i32> {
             let mut s = Store::open(&home, &root)?;
             let (n, files) = match a.words.get(1).map(|w| number(w)) {
                 Some(Ok(n)) => (n, &a.words[2..]),
-                _ => match s.view(1)?.turns.first() {
-                    Some(t) => (t.n, &a.words[1..]),
-                    None => bail!("no steps in {place} yet"),
-                },
+                _ => {
+                    let v = s.view(20)?.turns;
+                    match v.iter().find(|t| t.kind != BETWEEN).or(v.first()) {
+                        Some(t) => (t.n, &a.words[1..]),
+                        None => bail!("no steps in {place} yet"),
+                    }
+                }
             };
             for (k, l) in s.show(n, paths(&root, files)?.as_ref())? {
                 println!("{}", match k {
@@ -331,6 +345,9 @@ pub fn run(args: &[String]) -> Result<i32> {
                         Some(n) => n,
                         None => {
                             println!("Nothing to undo in {place}.");
+                            if let Some(b) = beside(&s.view(usize::MAX)?.turns, 0, true) {
+                                println!("But {b}");
+                            }
                             return Ok(1);
                         }
                     },
@@ -339,10 +356,13 @@ pub fn run(args: &[String]) -> Result<i32> {
                     if !a.json {
                         println!("{place}, everything since step {n}");
                     }
-                    (n, s.since(n)?, vec![])
+                    let files = s.since(n)?;
+                    (n, files, beside(&s.view(usize::MAX)?.turns, n, false).into_iter().collect())
                 } else {
                     let v = s.view(usize::MAX)?;
-                    let Some(t) = v.turns.into_iter().find(|t| t.n == n) else { bail!("there is no step {n} (see: keeptty undo list)") };
+                    let beside = beside(&v.turns, n, false);
+                    let Some(mut t) = v.turns.into_iter().find(|t| t.n == n) else { bail!("there is no step {n} (see: keeptty undo list)") };
+                    t.notes.extend(beside);
                     if !a.json {
                         println!("{place}\n{}", headline(&t, now));
                     }

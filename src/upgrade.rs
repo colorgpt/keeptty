@@ -347,6 +347,7 @@ impl Server {
         p.share = sp.share.clone();
         p.resume = sp.resume.clone();
         p.rerun = h.rerun.clone();
+        p.restored = sp.fg.clone().filter(|_| h.fg.is_none()).map(|f| (f, sp.resume.clone()));
         if !sp.uid.is_empty() {
             p.uid = sp.uid.clone();
         }

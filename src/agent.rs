@@ -147,9 +147,28 @@ pub fn flag_session_id(args: &str) -> Option<String> {
     None
 }
 
-const CLAUDE_FLAGS: [&str; 7] =
-    ["--model", "--permission-mode", "--add-dir", "--agent", "--fallback-model", "--effort", "--mcp-config"];
-const CLAUDE_SWITCHES: [&str; 4] = ["--dangerously-skip-permissions", "--verbose", "--ide", "--chrome"];
+const CLAUDE_FLAGS: [&str; 8] =
+    ["--model", "--permission-mode", "--add-dir", "--agent", "--fallback-model", "--effort", "--mcp-config", "--setting-sources"];
+const CLAUDE_SWITCHES: [&str; 5] = ["--dangerously-skip-permissions", "--verbose", "--ide", "--chrome", "--strict-mcp-config"];
+/// Lists of tools it may or may not use. A resumed agent must not be allowed more than before.
+const CLAUDE_TOOLS: [&str; 5] = ["--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--tools"];
+
+/// A list of tools at the start of `toks`, and how many words it takes. The words were split at
+/// spaces, also inside `Bash(git push:*)`; Claude takes the whole list as one argument too.
+fn tool_list(toks: &[&str]) -> (String, usize) {
+    let mut list = String::new();
+    let mut n = 0;
+    while let Some(t) = toks.get(n) {
+        let inside = list.matches('(').count() > list.matches(')').count();
+        if t.starts_with('-') && !inside {
+            break;
+        }
+        list += if n == 0 { "" } else { " " };
+        list += t;
+        n += 1;
+    }
+    (list, n)
+}
 
 fn shell_quote(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c)) {
@@ -172,9 +191,22 @@ pub fn resume_command(kind: &str, args: &str, session_id: Option<&str>) -> Optio
                 let t = toks[i];
                 if CLAUDE_SWITCHES.contains(&t) {
                     kept += &format!(" {t}");
+                } else if CLAUDE_TOOLS.contains(&t) {
+                    let (list, n) = tool_list(&toks[i + 1..]);
+                    kept += &format!(" {t} {}", if n == 0 { "''".into() } else { shell_quote(&list) });
+                    i += n;
                 } else if CLAUDE_FLAGS.contains(&t) && i + 1 < toks.len() {
                     kept += &format!(" {t} {}", shell_quote(toks[i + 1]));
                     i += 1;
+                } else if let Some((f, v)) = t.split_once('=').filter(|(f, _)| CLAUDE_TOOLS.contains(f)) {
+                    // Only this word belongs to it, and more while a bracket is open.
+                    let mut list = v.to_string();
+                    while list.matches('(').count() > list.matches(')').count() && i + 1 < toks.len() {
+                        i += 1;
+                        list += " ";
+                        list += toks[i];
+                    }
+                    kept += &format!(" {f}={}", shell_quote(&list));
                 } else if let Some((f, _)) = t.split_once('=') {
                     if CLAUDE_FLAGS.contains(&f) {
                         kept += &format!(" {}", shell_quote(t));
@@ -353,6 +385,20 @@ mod tests {
             resume_command("claude", a, flag_session_id(a).as_deref()).unwrap(),
             "claude --resume 0b6a5c8e-1b2c-4d3e-8f90-123456789abc --model opus"
         );
+    }
+
+    #[test]
+    fn a_resumed_agent_may_do_no_more_than_before() {
+        // As `ps` prints it: the quotes around the lists are gone.
+        let r = |a: &str| resume_command("claude", a, None).unwrap();
+        assert_eq!(
+            r("claude --strict-mcp-config --setting-sources project,local --dangerously-skip-permissions --disallowedTools Bash(rm -rf:*) Bash(git push:*),Write --model opus"),
+            "claude --continue --strict-mcp-config --setting-sources project,local --dangerously-skip-permissions --disallowedTools 'Bash(rm -rf:*) Bash(git push:*),Write' --model opus"
+        );
+        assert_eq!(r("claude --allowedTools=Bash(npm run x:*) fix it"), "claude --continue --allowedTools='Bash(npm run x:*)'");
+        assert_eq!(r("claude --disallowedTools=Bash fix it"), "claude --continue --disallowedTools=Bash");
+        assert_eq!(r("claude --tools  --model haiku"), "claude --continue --tools '' --model haiku");
+        assert_eq!(r("claude --tools it's"), "claude --continue --tools 'it'\\''s'");
     }
 
     #[test]

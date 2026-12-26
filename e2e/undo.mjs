@@ -10,7 +10,9 @@
 //  3. choosing files, and seeing what changed, inside the app
 //  4. the command: list, show, undo, redo; without a terminal it asks for -y
 //  5. your own later edits are kept
-//  6. the agent's first tool waits until the "before" copy is done, but never over ~4 s
+//  6. the agent's first tool waits until the "before" copy is done, but never over ~4 s;
+//     what changes in between turns (a background command, your own edits after Esc) is
+//     kept apart and never undone by itself
 //  7. keeptty upgraded, or killed (-9), in the middle of a turn: it can still be undone
 //  8. an agent without hooks (a fake codex), with a slow and silent command
 //  9. two agents in one folder: only what is certainly that agent's goes back by itself
@@ -24,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { openWindow } from './window.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BIN = path.resolve(HERE, '../target/release/keeptty');
+const BIN = process.env.KEEPTTY_BIN || path.resolve(HERE, '../target/release/keeptty');
 const OUT = path.join(HERE, 'out');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
@@ -255,7 +257,47 @@ try {
   type(w, 'done\r');
   await waitFor(() => !u(p1).open);
 
-  // ---- 6b. a live upgrade in the middle of a turn ----
+  // ---- 6a. changes that belong to no turn ----
+  await turn('build it in the background');
+  type(w, 'later sleep 2; rm -rf src; echo late > late.txt\r');
+  await w.waitFor(/left running/);
+  type(w, 'done\r');
+  await waitFor(() => !u(p1).open);
+  const early = snap(PROJ) === start;
+  await waitFor(() => fs.existsSync(path.join(PROJ, 'late.txt')));
+  await sleep(200);
+  was = snap(PROJ);
+  r = run(PROJ, 'undo', '-y');
+  const step = r.stdout.match(/But step (\d+) changed 3 files, 2 deleted in between turns/)?.[1];
+  check('what a background command did after the turn is found, not undone by itself', early && step && r.status === 1 && snap(PROJ) === was, r.stdout.trim().split('\n').at(-1));
+  check('and undo says whose work it may be', /your own edits, or the work of `sleep 2; rm -rf src; echo late > late.txt`, which claude in %\d+ left running/.test(r.stdout));
+  type(w, `${CB}u`);
+  await w.waitFor(/in between/);
+  type(w, 'gu');
+  check('on the screen, `u` alone doesn’t touch it either', (await w.waitFor(/these may be your own edits: press Enter/)) && snap(PROJ) === was);
+  await w.settle(300, 2000);
+  w.saveHtml(path.join(OUT, '23-between.html'), 'keeptty undo: what changed in between turns is a step of its own', []);
+  type(w, '\r');
+  await w.waitFor(/3 of 3 ticked/);
+  type(w, 'u');
+  check('chosen on purpose, it goes back', (await w.waitFor(/undone: put 2 files back, removed 1 file/)) && snap(PROJ) === start);
+  type(w, '\x1b');
+  await waitFor(() => state().undo.length === 0);
+
+  // ---- 6b. you interrupt the agent, then work yourself ----
+  await turn('half a job', 'bash rm run.sh');
+  type(w, '\x1b');
+  await sleep(300);
+  const still = u(p1).open;
+  type(w, 'interrupted\r');
+  check('Esc in the middle of a turn ends it, once the agent stopped', still && (await waitFor(() => !u(p1).open, 4000)) && state().panes[p1].agent.state === 'idle', state().panes[p1].agent.state);
+  await sleep(300);
+  fs.writeFileSync(path.join(PROJ, 'README.md'), 'written by me after Esc\n');
+  r = run(PROJ, 'undo', '-y');
+  check('so your own edits after it aren’t the agent’s', fs.existsSync(path.join(PROJ, 'run.sh')) && fs.readFileSync(path.join(PROJ, 'README.md'), 'utf8') === 'written by me after Esc\n', r.stdout.trim().split('\n').at(-2));
+  fs.writeFileSync(path.join(PROJ, 'README.md'), files['README.md']);
+
+  // ---- 6c. a live upgrade in the middle of a turn ----
   await turn('half way', 'bash rm run.sh');
   const pid = state().pid;
   const next = path.join(T, 'next-keeptty');

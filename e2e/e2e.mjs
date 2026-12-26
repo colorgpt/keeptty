@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { openWindow } from './window.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BIN = path.resolve(HERE, '../target/release/keeptty');
+const BIN = process.env.KEEPTTY_BIN || path.resolve(HERE, '../target/release/keeptty');
 const OUT = path.join(HERE, 'out');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
@@ -58,7 +58,7 @@ const env = {
 const keeptty = (...args) => execFileSync(BIN, args, { env, encoding: 'utf8', timeout: 10000 }).trim();
 const state = () => JSON.parse(keeptty('json'));
 const daemonPid = () => Number(fs.readFileSync(path.join(env.KEEPTTY_HOME, 'keepttyd.pid'), 'utf8'));
-const win = () => openWindow({ cols: 150, rows: 42, env, cwd: HOME, command: BIN, args: ['attach'] });
+const win = (args = [], extra = {}) => openWindow({ cols: 150, rows: 42, env: { ...env, ...extra }, cwd: HOME, command: BIN, args: ['attach', ...args] });
 const type = (w, s) => w.proc.write(s);
 const CB = '\x02';
 const REDACT = [];
@@ -151,8 +151,21 @@ try {
   check('reattach shows the same panes', (await w.waitFor(/pane-three-here/)) && /fake claude args/.test(w.text()));
 
   // ---- 7. kill -9 the daemon, restore ----
+  // Claude asked the terminal what it is: replayed later, that must not be answered again.
+  keeptty('send', '-t', `%${p2}`, 'query', 'Enter');
+  await w.waitFor(/asked the terminal/);
   keeptty('save');
   const oldId = s.panes[p2].agent?.session_id;
+  // A first crash after which nothing is resumed yet, and a second one: Claude isn't forgotten.
+  process.kill(daemonPid(), 'SIGKILL');
+  await w.waitFor(/lost the connection/, 3000);
+  w.kill();
+  w = win([], { KEEPTTY_RESUME: '0' });
+  const offered = await w.waitFor(/claude was running: conversation [0-9a-f]{8}/, 10000);
+  await sleep(1500);
+  const shell = keeptty('capture', '-t', `%${p2}`).trimEnd().split('\n').at(-1);
+  check('replayed output types nothing into the new shell', offered && /^\S*\s*[$%#>]$/.test(shell.trim()), JSON.stringify(shell));
+  keeptty('save');
   const pid = daemonPid();
   process.kill(pid, 'SIGKILL');
   await sleep(500);
