@@ -361,6 +361,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeptty"
+version = "0.2.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "base64",
+ "crossbeam-channel",
+ "getrandom 0.2.17",
+ "libc",
+ "portable-pty",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "sha2",
+ "signal-hook 0.3.18",
+ "toml",
+ "uuid",
+ "webpki-roots",
+ "zstd",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -487,32 +513,6 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
-
-[[package]]
-name = "keeptty"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "anyhow",
- "base64",
- "crossbeam-channel",
- "getrandom 0.2.17",
- "libc",
- "portable-pty",
- "rcgen",
- "ring",
- "rustls",
- "rustls-pki-types",
- "security-framework",
- "serde",
- "serde_json",
- "sha2",
- "signal-hook 0.3.18",
- "toml",
- "uuid",
- "webpki-roots",
- "zstd",
-]
 
 [[package]]
 name = "polling"

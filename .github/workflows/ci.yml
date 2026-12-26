@@ -58,6 +58,8 @@ jobs:
         run: node e2e/e2e.mjs
       - name: End-to-end, history
         run: node e2e/history.mjs
+      - name: End-to-end, undo
+        run: node e2e/undo.mjs
       - name: End-to-end, agent teams
         run: node e2e/team.mjs
       - name: End-to-end, M6

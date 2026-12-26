@@ -31,6 +31,9 @@ mod server;
 mod shell;
 mod tmux;
 mod transcripts;
+mod undo;
+mod undo_cli;
+mod undo_ui;
 mod upgrade;
 mod up;
 
@@ -68,6 +71,12 @@ History (every pane's past is kept 30 days, searchable):
   keeptty export -t %pane [--from T] [--to T] [-o file.cast]   asciinema recording
   keeptty usage                what agents used today (tokens, est. cost) and context per pane
 
+Undo (your files are copied, encrypted, before and after every agent turn; keeptty undo help):
+  keeptty undo [12]            put back what an agent's newest turn (or step 12) changed,
+                            whatever changed it: edits, rm, mv, scripts. Asks first.
+  keeptty redo                 take back the last undo
+  keeptty undo list | show 12  what each turn changed
+
 Keyless (agents only ever see stand-in keys; keeptty keyless help):
   keeptty keyless add openai --host api.openai.com   save a real key in the Keychain
   keeptty new --keyless        a session whose agents get stand-ins; the real key is put in
@@ -80,6 +89,7 @@ Keys (after Ctrl-b, like tmux):
   [  scroll mode (wheel works too)   Space  jump to the agent waiting longest
   y  copy Claude's last answer as clean text     r  run the restored command again
   /  search all history and conversations      t  time travel: scrub back through this pane
+  u  undo: see what each agent turn changed, and put it back
   S  share this pane with agents (MCP)     d  detach     ?  help
 
 Mouse: wheel scrolls history, click focuses a pane, drag a border to resize,
@@ -118,6 +128,7 @@ fn main() {
             Ok(0)
         }
         Some("search") | Some("grep") | Some("history") | Some("replay") | Some("export") | Some("usage") => recall_cli::run(&args),
+        Some("undo") | Some("redo") => undo_cli::run(&args),
         Some("keyless") => keyless_cli::run(&args),
         Some("config") => config::cli(&args),
         Some("__decrypt") => crypt::cli(&args),

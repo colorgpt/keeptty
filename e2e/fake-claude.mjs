@@ -6,6 +6,7 @@
 // - runs the hook commands from --settings (SessionStart, Notification, Stop, ...) with
 //   the same JSON on stdin that Claude Code sends.
 // Typing a line into it triggers events: "ask" (permission prompt), "work", "done",
+// "turn <prompt>", "bash <cmd>" and "edit <file> <text>" (a turn with tools, for undo),
 // "osc" (OSC 7501 status), "bg" (starts a background command like Claude's Bash tool).
 // As an agent-team lead it drives tmux exactly the way Claude Code 2.1.104's TmuxBackend
 // does (same commands, same order): "team a b c" spawns teammates, "hide %N" / "show %N" /
@@ -134,6 +135,24 @@ rl.on('line', (l) => {
   } else if (cmd === 'work') {
     hook('UserPromptSubmit', { prompt: 'work' });
     console.log('[working]');
+  } else if (cmd.startsWith('turn ')) {
+    hook('UserPromptSubmit', { prompt: cmd.slice(5) });
+    console.log('[turn started]');
+  } else if (cmd.startsWith('bash ')) {
+    // Like Claude's Bash tool: the command only runs once the PreToolUse hook is back.
+    const t0 = Date.now();
+    hook('PreToolUse', { tool_name: 'Bash', tool_input: { command: cmd.slice(5) } });
+    const waited = Date.now() - t0;
+    const r = spawnSync('/bin/sh', ['-c', cmd.slice(5)], { encoding: 'utf8' });
+    hook('PostToolUse', { tool_name: 'Bash', tool_input: { command: cmd.slice(5) } });
+    console.log(`bash-done[${r.status}] waited=${waited}`);
+  } else if (cmd.startsWith('edit ')) {
+    const [, file, text] = cmd.match(/^edit (\S+) (.*)$/);
+    const input = { file_path: path.resolve(cwd, file), content: text };
+    hook('PreToolUse', { tool_name: 'Write', tool_input: input });
+    fs.writeFileSync(input.file_path, text.replaceAll('\\n', '\n'));
+    hook('PostToolUse', { tool_name: 'Write', tool_input: input });
+    console.log(`edited ${file}`);
   } else if (cmd === 'done') {
     hook('Stop', {});
     console.log('[done]');

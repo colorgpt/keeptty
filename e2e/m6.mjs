@@ -356,6 +356,9 @@ panes = [
   const tickBefore = lastTick(P1);
   const notKeeptty = run(['upgrade', '--to', '/bin/ls']);
   check('`keeptty upgrade` refuses a binary that isn\'t keeptty, and nothing changes', notKeeptty.status !== 0 && state().pid === b.pid && !state().upgraded, (notKeeptty.stderr || notKeeptty.stdout).trim().slice(0, 80));
+  // Other daemons try to start all through the upgrade, as a second window would: they must
+  // wait for the new one, and the new one must not mistake them (or its own past) for a server.
+  const rivals = spawn('/bin/sh', ['-c', `for i in $(seq 40); do "${BIN}" __daemon & sleep 0.01; done; wait`], { env, stdio: 'ignore' });
   const ug = run(['upgrade', '--to', NEXT]);
   check('`keeptty upgrade` hands every session to the new binary', ug.status === 0 && /kept their programs running/.test(ug.stdout), ug.stdout.trim().split('\n').pop());
   const a = state();

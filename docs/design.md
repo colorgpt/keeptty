@@ -110,6 +110,8 @@ A refusal says how to share ("ask the user to run `keeptty share -t %3`"). The s
 5. The new daemon restores state, takes over each terminal by fd, rebuilds the screens, re-registers keyless tokens on the inherited socket (same port, so the shells' `HTTPS_PROXY` stays valid), and nudges the size so full-screen programs redraw. The handoff file is deleted.
 6. Attached windows reconnect within a fraction of a second, and passthrough windows reattach without re-sending scrollback.
 
+The new process knows from `--handoff` and the pid file that it is the server, so it takes the socket without asking whether one is running: a helper being started at that very moment can hold a copy of the old socket for a few milliseconds. (0.1.0 asked, and could quit there, ending every session.) Any other daemon that starts during a handoff waits for the new one. An agent's open turn, for undo, is handed over too.
+
 If `exec` fails, the daemon undoes the fd flags and keeps running the old version. If the handoff versions differ, `keeptty upgrade` refuses and suggests `keeptty kill-server --keep` (restart with resume). The client's version-mismatch message now points at `keeptty upgrade`.
 
 ## 7. Passthrough attach

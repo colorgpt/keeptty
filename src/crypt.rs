@@ -116,6 +116,12 @@ fn key() -> Option<&'static LessSafeKey> {
     .as_ref()
 }
 
+/// False when files should be encrypted but there's no key to do it with. Undo keeps copies of
+/// your files, secrets included, so it stops rather than write them as they are.
+pub fn usable() -> bool {
+    !enabled() || key().is_some()
+}
+
 /// Encrypts `plain` (or returns it as is when encryption is off or there's no key).
 pub fn seal(plain: &[u8]) -> Vec<u8> {
     if !enabled() {
@@ -212,15 +218,28 @@ pub fn cli(args: &[String]) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+/// Tests use a throwaway key file, never the login Keychain.
+#[cfg(test)]
+pub fn test_key() -> PathBuf {
+    static ONCE: OnceLock<PathBuf> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("keeptty-crypt-{}", std::process::id()));
+        std::env::set_var("KEEPTTY_KEY_STORE", "file");
+        std::env::set_var("KEEPTTY_HOME", &dir);
+        std::env::set_var("KEEPTTY_CONFIG", dir.join("none.toml"));
+        assert!(key().is_some());
+        dir
+    })
+    .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn seal_open_and_records() {
-        std::env::set_var("KEEPTTY_KEY_STORE", "file");
-        let dir = std::env::temp_dir().join(format!("keeptty-crypt-{}", std::process::id()));
-        std::env::set_var("KEEPTTY_HOME", &dir);
+        let dir = test_key();
         let s = seal(b"hello secret");
         assert!(s.starts_with(MAGIC));
         assert!(!s.windows(6).any(|w| w == b"secret"));

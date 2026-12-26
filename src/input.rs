@@ -269,7 +269,8 @@ impl Server {
     }
 
     fn paste_bytes(&mut self, cid: u32, data: &[u8]) {
-        if let Some(p) = self.active_pane(cid).and_then(|id| self.panes.get(&id)) {
+        if let Some(p) = self.active_pane(cid).and_then(|id| self.panes.get_mut(&id)) {
+            p.undo.typed = true;
             p.write(data);
         }
     }
@@ -329,6 +330,10 @@ impl Server {
             self.results_key(cid, key);
             return;
         }
+        if c.undo.is_some() && !c.prefix {
+            self.undo_key(cid, key);
+            return;
+        }
         if let Some(conf) = c.confirm.take() {
             self.dirty_render = true;
             if key == Key::Char('y') || key == Key::Char('Y') {
@@ -373,6 +378,7 @@ impl Server {
                 self.dirty_render = true;
             }
         }
+        p.undo.typed = true;
         let kitty = (p.term.mode().bits() >> 18) & 0x1f;
         match (kitty, legacy_key(tok)) {
             (0, Some(b)) => p.write(&b),
@@ -545,6 +551,7 @@ impl Server {
             Key::Char(' ') => self.inbox_jump(cid),
             Key::Char('/') => self.open_prompt(cid, crate::server::PromptKind::Search),
             Key::Char('t') => self.open_travel(cid, id),
+            Key::Char('u') => self.open_undo(cid, id),
             Key::Char('r') => {
                 if let Some(p) = self.panes.get_mut(&id) {
                     match p.rerun.take() {
@@ -576,7 +583,7 @@ impl Server {
             }
             Key::Char('?') => flash(
                 self,
-                "% split │ · \" split ─ · arrows/o move · z zoom · x close · c new window · n p 0-9 windows · [ scroll · Space next agent waiting · y copy Claude's answer · / search everything · t time travel · r rerun · s session · S share with agents · d detach".into(),
+                "% split │ · \" split ─ · arrows/o move · z zoom · x close · c new window · n p 0-9 windows · [ scroll · Space next agent waiting · y copy Claude's answer · / search everything · t time travel · u undo what an agent changed · r rerun · s session · S share with agents · d detach".into(),
             ),
             Key::Esc | Key::Other => {}
             _ => {
@@ -659,6 +666,15 @@ impl Server {
         let button = m.b & 3;
         let shift = m.b & 4 != 0;
         let left_press = m.press && !motion && !wheel && button == 0;
+
+        if self.clients[&cid].undo.is_some() {
+            if wheel && button < 2 {
+                for _ in 0..3 {
+                    self.undo_key(cid, if button == 0 { Key::Up } else { Key::Down });
+                }
+            }
+            return;
+        }
 
         if let Some(path) = drag {
             if motion {

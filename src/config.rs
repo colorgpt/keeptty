@@ -28,6 +28,7 @@ pub struct Config {
     pub shell: Option<String>,
     pub history: History,
     pub mcp: Mcp,
+    pub undo: Undo,
     /// Extra keys after the prefix: key → keeptty command, e.g. `g = "new-window -c ~/code"`.
     pub bind: BTreeMap<String, String>,
 }
@@ -55,6 +56,25 @@ pub struct Mcp {
     pub run: bool,
 }
 
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct Undo {
+    /// Copy a project's changed files (encrypted) before and after every agent turn.
+    pub keep: bool,
+    pub days: u64,
+    /// Disk space for all projects together. One project's files may use half of it; its
+    /// biggest files are left out first.
+    pub max_mb: u64,
+    /// More folders not to copy, by name or by path inside the project.
+    pub skip: Vec<String>,
+}
+
+impl Default for Undo {
+    fn default() -> Self {
+        Undo { keep: true, days: 7, max_mb: 2048, skip: Vec::new() }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -66,6 +86,7 @@ impl Default for Config {
             shell: None,
             history: History::default(),
             mcp: Mcp::default(),
+            undo: Undo::default(),
             bind: BTreeMap::new(),
         }
     }
@@ -299,6 +320,12 @@ pub const TEMPLATE: &str = r#"# keeptty settings. Every line is optional; delete
 # max_mb = 2048
 # encrypt = true          # encrypt history with a key in your login Keychain
 # scrub_secrets = true    # mask API keys and tokens before they reach history
+
+[undo]
+# keep = true             # copy changed files around every agent turn, so Ctrl-b u can undo it
+# days = 7
+# max_mb = 2048           # for all projects together
+# skip = ["data", "assets/video"]   # more folders not to copy (node_modules etc. never are)
 
 [mcp]
 # Panes agents may read through keeptty's MCP server without `keeptty share`:

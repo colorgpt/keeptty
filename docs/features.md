@@ -63,6 +63,15 @@ Everything keeptty does, measured numbers, and its limits. The short version is 
 - About 55 tmux commands are understood (targets like `main:0.1`, `%3`, `@2`; formats like `#{pane_id}`, `#{?pane_active,a,b}`, `#S:#I.#P`; flags written the getopt way; `;`-separated command lists). Each call is logged in `keepttyd.log`.
 - After a crash, team windows come back with their title lines. The lead resumes its conversation; teammates are **not** resumed on their own (the lead starts new ones), and `Ctrl-b r` resumes one if you want it.
 
+**Undo what an agent did to your files.**
+- **It watches the folder, not the agent.** When an agent starts a turn, keeptty copies the project; when the turn ends, it compares. So it catches everything the turn changed: edits, `rm -rf`, `mv`, a script, a code generator. Files that git ignores (like `.env.local`) are covered too, and your git repository is never touched.
+- **`Ctrl-b u`** lists the turns, newest first, with your prompt, the files and the lines added and removed. `u` puts a turn back, `Enter` lets you choose files, `d` shows what changed, `b` goes back to before that turn (it and everything after it), `r` redoes.
+- **The same in any shell:** `keeptty undo` (shows the newest turn, then asks), `keeptty undo 12 src/app.ts`, `keeptty undo --since 12`, `keeptty undo list`, `keeptty undo show 12`, `keeptty redo`. It works without the daemon, also after a crash in the middle of a turn. `keeptty undo save "before the refactor"` marks a point of your own.
+- **Any agent.** Claude Code reports its turns through its hooks. For agents that report nothing, keeptty goes by their output: a turn starts when you press keys and the agent starts printing.
+- **It doesn't overwrite newer work.** A file that changed again after the turn stays as it is, and undo says so (`--all` includes it). With two agents in one folder, a file that may be the other agent's isn't picked for you. Undo checks its copies before it touches anything, and an undo can itself be undone.
+- **The first tool of a turn waits for the copy**, never longer than about 4 seconds. On a project of 594 files (18 MB) the first copy took 0.15 s and later ones 0.03 s. On one of 51,517 files, 18 s once and then about 1 s.
+- **Where the copies are:** in keeptty's own folder, encrypted like history, for 7 days, up to 2 GB for all projects together. `keeptty undo status` shows them, `keeptty undo forget` deletes a project's. Settings: `[undo]` with `keep`, `days`, `max_mb`, `skip`. `keeptty history off` for a pane turns its undo off too.
+
 **Every pane's past, kept and searchable (M5, history).**
 - **Kept for 30 days, closed panes included.** Each minute of a pane's output (or each 4 MB) is moved from the journal into `history/<pane id>/` as a compressed segment that starts with a keyframe (the screen at that moment), with a timestamp on every chunk. Older than 30 days, or past 2 GB in all, is deleted oldest first (`KEEPTTY_HISTORY_DAYS`, `KEEPTTY_HISTORY_MB`). The work happens on a background thread, so panes never wait for it.
 - **A text index** is built per segment: lines as they scroll off, plus the whole screen each time output pauses for a second. That makes full-screen programs (Claude Code, vim) searchable too, which tmux scrollback can't do.
@@ -127,6 +136,12 @@ All numbers come from `e2e/e2e.mjs` and a side-by-side run against tmux on an is
 - **Live upgrade needs both binaries to speak the same handoff version** (`keeptty upgrade` checks; otherwise `keeptty kill-server --keep` restarts with resume). A pane's journal starts a new generation at the handover.
 - **Passthrough attach:** one passthrough window per pane. keeptty keys other than prefix `d` don't work there. Other windows showing that session keep drawing the pane at its layout size, cut to fit, until you detach.
 - **The MCP server isn't a sandbox:** a program in a keeptty pane can run `keeptty capture` itself. Sharing rules keep agents that follow instructions (including injected ones) to what you shared.
+- **Undo covers files in the project folder, nothing else.** A database on a server, a `git push`, a sent email or a file outside the folder stays as the agent left it. Commits stay too: undo puts the files back and tells you that git moved.
+  - Not copied: `node_modules`, `.git`, virtual environments and build folders (reinstall or rebuild them), git repositories inside a repository, files over 20 MB, and in very big projects the largest files, so that one project uses at most half the space. Undo names what it left out.
+  - No undo in your home folder itself, or for more than 300,000 files.
+  - The agent isn't told. Tell it that you undid its work, or it will go on as if its files were there.
+  - If you edit files yourself while an agent works in the same folder, your edits count as part of its turn. Look at the list before you press `u`, or choose files.
+  - Tested with scripted agents, not yet with a long real Claude Code or Codex session.
 - **Time travel shows the past as it was when you opened it**; new output after that appears when you go back to live. It replays one segment at a time, so a jump into a busy minute can take a moment.
 - **Usage needs the transcripts on this computer.** A pane's context % needs keeptty to know its conversation: exact for Claude started in a keeptty pane; otherwise only when it's the one agent of its kind in that folder. Cost is an estimate, not your bill.
 - Searching is a plain scan of the compressed index: fast for weeks of normal use, slower near the 2 GB limit. A real index is later work.
@@ -151,6 +166,7 @@ All numbers come from `e2e/e2e.mjs` and a side-by-side run against tmux on an is
 - [src/transcripts.rs](../src/transcripts.rs): reads Claude Code and Codex transcripts for usage, cost estimates and conversation search.
 - [src/recall.rs](../src/recall.rs): M5 in the app: `Ctrl-b /` results, find in scroll mode, time travel keys, usage in the status bar.
 - [src/recall_cli.rs](../src/recall_cli.rs): `keeptty search`, `history`, `replay`, `export`, `usage`.
+- [src/undo.rs](../src/undo.rs), [src/undo_ui.rs](../src/undo_ui.rs), [src/undo_cli.rs](../src/undo_cli.rs): undo. The encrypted store of copies and the rules for putting files back; turns and the `Ctrl-b u` screen; `keeptty undo` and `keeptty redo`.
 - [src/keyless.rs](../src/keyless.rs), [src/relay.rs](../src/relay.rs), [src/keyless_srv.rs](../src/keyless_srv.rs), [src/keyless_cli.rs](../src/keyless_cli.rs): Keyless. They cover the key store (Keychain), stand-ins, host rules, masking, the relay (proxy, local CA, swapping), the daemon side and `keeptty keyless`.
 - [src/config.rs](../src/config.rs), [src/up.rs](../src/up.rs): `config.toml` and `keeptty config`; `keeptty.toml` and `keeptty up`.
 - [src/crypt.rs](../src/crypt.rs), [src/scrub.rs](../src/scrub.rs): encryption at rest (key in the Keychain) and secret scrubbing for history.

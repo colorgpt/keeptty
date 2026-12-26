@@ -49,6 +49,8 @@ pub enum Msg {
     Found(u32, String, Vec<crate::history::Hit>, Vec<crate::transcripts::THit>),
     /// Something the Keyless relay did (blocked a host, swapped or masked a key).
     Keyless(crate::relay::Event),
+    /// A background job for undo finished.
+    Undo(crate::undo_ui::Done),
 }
 
 /// A one-line prompt in the status bar.
@@ -149,6 +151,8 @@ pub struct Client {
     pub status_hits: Vec<(u16, u16, usize)>,
     pub prompt: Option<Prompt>,
     pub results: Option<Results>,
+    /// The undo screen (`Ctrl-b u`).
+    pub undo: Option<crate::undo_ui::UndoBox>,
     /// `keeptty attach -p %3`: this client gets that pane's raw output (M6 passthrough).
     pub passthrough: Option<u32>,
 }
@@ -174,6 +178,7 @@ impl Client {
             status_hits: Vec::new(),
             prompt: None,
             results: None,
+            undo: None,
             passthrough: None,
         }
     }
@@ -235,14 +240,31 @@ pub struct Server {
     pub upgrade_to: Option<std::path::PathBuf>,
     /// The Keyless relay's listening socket, handed over by an older daemon.
     pub handoff_relay: Option<std::net::TcpListener>,
+    /// Undo: a thread per project, and tool hooks waiting for a copy (client, pane, since).
+    pub undo_lanes: crate::undo_ui::Lanes,
+    pub undo_held: Vec<(u32, u32, Instant)>,
 }
 
 pub fn run() -> anyhow::Result<i32> {
     let p = paths::get();
     fs::create_dir_all(&p.panes)?;
-    if UnixStream::connect(&p.sock).is_ok() {
-        eprintln!("keeptty: a server is already running");
-        return Ok(0);
+    // After `keeptty upgrade` this process already is the server, and holds every running
+    // program. Its old socket may still answer for a moment, when a helper (`ps`) was being
+    // started at that very time and has a copy of it. Giving up then would end every session.
+    let taking_over = std::env::args().any(|a| a == "--handoff") && fs::read_to_string(&p.pid).is_ok_and(|s| s.trim() == std::process::id().to_string());
+    if !taking_over {
+        // In the middle of an upgrade nobody answers for a moment: wait for the new daemon,
+        // don't become a second one.
+        loop {
+            if UnixStream::connect(&p.sock).is_ok() {
+                eprintln!("keeptty: a server is already running");
+                return Ok(0);
+            }
+            if !crate::upgrade::in_progress(&p) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     let _ = fs::remove_file(&p.sock);
     let listener = UnixListener::bind(&p.sock)?;
@@ -293,6 +315,10 @@ pub fn run() -> anyhow::Result<i32> {
         log!("config: {e}; using the defaults");
     }
     srv.restore();
+    if srv.upgraded.is_none() {
+        let (home, now) = (srv.p.home.clone(), persist::now_ms());
+        std::thread::spawn(move || crate::undo_ui::close_stale(&home, now));
+    }
     srv.run_loop(rx);
     srv.shutdown();
     Ok(0)
@@ -427,6 +453,8 @@ impl Server {
             upgraded: None,
             upgrade_to: None,
             handoff_relay: None,
+            undo_lanes: Default::default(),
+            undo_held: Vec::new(),
         }
     }
 
@@ -462,6 +490,7 @@ impl Server {
         match m {
             Msg::Output(id, gen, data) => self.on_output(id, gen, &data),
             Msg::Keyless(e) => self.on_keyless(e),
+            Msg::Undo(d) => self.on_undo(d),
             Msg::Exited(id, gen, code) => {
                 if self.panes.get(&id).is_some_and(|p| p.gen == gen) {
                     log!("pane %{id} exited ({code})");
@@ -545,6 +574,11 @@ impl Server {
                     }
                     "hook" => {
                         self.on_hook(&v);
+                        let id = v["pane"].as_str().and_then(pane_ref).unwrap_or(0);
+                        if self.undo_holds(id, v["event"].as_str().unwrap_or("")) {
+                            self.undo_held.push((cid, id, Instant::now()));
+                            return;
+                        }
                         if let Some(c) = self.clients.remove(&cid) {
                             c.send_json(json!({ "op": "result", "code": 0, "out": "" }));
                         }
@@ -754,6 +788,9 @@ impl Server {
 
     pub fn close_pane(&mut self, id: u32) {
         self.passthrough_closing(id);
+        if self.panes.get(&id).is_some_and(|p| p.undo.open) {
+            self.undo_end(id);
+        }
         if let Some(mut p) = self.panes.remove(&id) {
             self.keyless_forget(&p.keyless);
             p.hangup();
@@ -1041,6 +1078,7 @@ impl Server {
             );
             self.notify_user(&text);
         }
+        self.undo_state(id);
     }
 
     pub fn notify_user(&self, text: &str) {
@@ -1112,6 +1150,7 @@ impl Server {
             "Stop" => a.set_state(Some(State::Done), None),
             _ => {}
         }
+        self.undo_hook(id, event, data);
         self.agent_changed(id, before);
     }
 
@@ -1135,6 +1174,9 @@ impl Server {
         }
         if !changed.is_empty() {
             self.dirty_render = true;
+        }
+        for id in changed {
+            self.undo_state(id);
         }
     }
 
@@ -1255,6 +1297,7 @@ impl Server {
     // ---------- timers ----------
 
     fn timers(&mut self) {
+        self.undo_release();
         // Keyless: output held back as a possible start of a real key goes out after 30 ms.
         let due: Vec<u32> = self
             .panes
@@ -1309,6 +1352,11 @@ impl Server {
         if self.last_slow.elapsed() >= Duration::from_secs(1) {
             self.last_slow = Instant::now();
             self.refresh_procs();
+            // An agent that exited in the middle of a turn.
+            let gone: Vec<u32> = self.panes.values().filter(|p| p.undo.open && p.agent.is_none()).map(|p| p.id).collect();
+            for id in gone {
+                self.undo_end(id);
+            }
             self.keep_awake();
             for p in self.panes.values_mut() {
                 let mut ended = None;
@@ -1490,6 +1538,7 @@ impl Server {
             }
         }
         self.draw_results(&mut scr, cid);
+        self.draw_undo(&mut scr, cid);
         let hits = self.status_line(&mut scr, cid, si);
         let c = self.clients.get(&cid).unwrap();
         // Mirror the active pane's input modes to the real terminal, so keys like
@@ -1544,6 +1593,7 @@ impl Server {
             if p.term.mode().contains(TermMode::SHOW_CURSOR)
                 && p.travel.is_none()
                 && c.results.is_none()
+                && c.undo.is_none()
                 && c.prompt.is_none()
                 && p.offset() == 0
                 && !p.scroll_mode
@@ -1622,6 +1672,8 @@ impl Server {
             }
         } else if let Some((f, _)) = &c.flash {
             (format!(" {f} "), C::I(3))
+        } else if let Some(b) = &c.undo {
+            (Server::undo_help(b).to_string(), C::I(3))
         } else if c.results.is_some() {
             (" ↑↓ choose · Enter open · / new search · Esc close ".to_string(), C::I(3))
         } else if active_pane.is_some_and(|p| p.travel.is_some()) {
@@ -1803,6 +1855,9 @@ impl Server {
         if let Some(h) = &handoff {
             self.upgraded = Some(persist::now_ms());
             log!("upgrade: took over {} running panes from keeptty {}", h.panes.len(), h.from);
+            for (id, hp) in &h.panes {
+                self.undo_adopt(*id, hp.undo_open.clone());
+            }
         }
         self.dirty_state = true;
     }
@@ -1918,6 +1973,7 @@ impl Server {
         } else {
             self.save_state();
         }
+        crate::undo_ui::settle(Duration::from_secs(3));
         let forget = self.forget_on_quit;
         let ids: Vec<u32> = self.panes.keys().copied().collect();
         for id in ids {
@@ -2038,6 +2094,7 @@ impl Server {
                 if let Some(a) = p.agent.as_mut() {
                     a.seen = true;
                 }
+                p.undo.typed = true;
                 p.write(&bytes);
                 (0, String::new())
             }
@@ -2248,6 +2305,7 @@ impl Server {
                     "resume": p.resume,
                     "keyless": self.keyless_json(p),
                     "no_history": p.no_history,
+                    "undo": self.undo_json(*id),
                     "share": p.share,
                 }),
             );
@@ -2268,6 +2326,7 @@ impl Server {
             "inbox": self.inbox(),
             "usage_today_usd": self.usage.today_usd(),
             "keyless": self.relay.as_ref().map(|r| json!({ "port": r.port, "ca": r.ca_path, "bundle": r.bundle_path })),
+            "undo": self.clients.values().filter_map(|c| c.undo.as_ref().map(|b| b.json())).collect::<Vec<_>>(),
             "results": self.clients.values().filter_map(|c| c.results.as_ref().map(|r| json!({ "q": r.q, "busy": r.busy, "n": r.items.len(), "sel": r.sel }))).collect::<Vec<_>>(),
         })
     }

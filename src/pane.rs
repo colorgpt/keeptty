@@ -120,6 +120,7 @@ pub struct Pane {
     pub kl: KeylessStats,
     /// "Don't keep history for this pane": nothing goes to the archive (M6).
     pub no_history: bool,
+    pub undo: crate::undo_ui::PaneUndo,
     /// Shared with agents through keeptty's MCP server: "read" or "write" (M6).
     pub share: Option<String>,
     pub mask: crate::keyless::Masker,
@@ -173,6 +174,7 @@ impl Pane {
             keyless: None,
             kl: KeylessStats::default(),
             no_history: false,
+            undo: Default::default(),
             share: None,
             mask: Default::default(),
             mask_at: None,

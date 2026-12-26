@@ -61,6 +61,9 @@ pub struct HPane {
     pub fg: Option<(u32, String, String)>,
     pub agent: Option<HAgent>,
     pub rerun: Option<String>,
+    /// An agent's turn is open for undo: the files its edit tools wrote so far.
+    #[serde(default)]
+    pub undo_open: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,6 +99,13 @@ fn keep_on_exec(fd: i32, keep: bool) {
             libc::fcntl(fd, libc::F_SETFD, if keep { f & !libc::FD_CLOEXEC } else { f | libc::FD_CLOEXEC });
         }
     }
+}
+
+/// Is another daemon being replaced right now? It wrote its handoff a moment ago, and the new
+/// one, which has the running programs, is about to take the socket.
+pub fn in_progress(p: &Paths) -> bool {
+    let age = std::fs::metadata(file(p)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    age.is_some_and(|a| a < Duration::from_secs(8))
 }
 
 /// The handoff an older daemon left for this one (read once, then deleted).
@@ -184,6 +194,8 @@ impl Server {
 
     /// Writes the handoff and `exec`s the new binary. Returns only if that failed.
     pub fn do_upgrade(&mut self, to: &Path, rx: &Receiver<Msg>) {
+        // A copy of a project, or an undo, that is running finishes first.
+        crate::undo_ui::settle(Duration::from_secs(8));
         log!("upgrade: handing over to {}", to.display());
         for c in self.clients.values().filter(|c| c.attached) {
             c.send_json(json!({ "op": "reconnect", "session": c.session, "pane": c.passthrough.map(|p| format!("%{p}")) }));
@@ -211,6 +223,8 @@ impl Server {
             panes: BTreeMap::new(),
             relay_fd: self.relay.as_ref().map(|r| r.listen_fd),
         };
+        crate::undo_ui::settle(Duration::from_secs(2));
+        let undo_open: BTreeMap<u32, Vec<String>> = self.panes.keys().filter_map(|id| Some((*id, self.undo_handoff(*id)?))).collect();
         let mut fds = Vec::new();
         for (id, p) in self.panes.iter_mut() {
             let (Some(fd), Some(pid)) = (p.master_fd(), p.shell_pid) else { continue };
@@ -249,6 +263,7 @@ impl Server {
                         children: a.children.clone(),
                     }),
                     rerun: p.rerun.clone(),
+                    undo_open: undo_open.get(id).cloned(),
                 },
             );
             fds.push(fd);

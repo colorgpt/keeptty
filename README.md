@@ -10,10 +10,11 @@ keeptty is a terminal multiplexer for Claude Code, Codex, Gemini CLI, aider and 
 
 - **It never loses anything.** Every pane's output is journaled to disk as it arrives. After a crash or `kill -9`, `keeptty` brings back your sessions, layouts, folders and full scrollback, and resumes each Claude Code conversation exactly, by its session id. (It's built to do the same after a reboot, but that hasn't been tested yet.)
 - **It knows what every agent is doing.** Working, done, or waiting for you, with the question it asked. `Ctrl-b Space` jumps to the agent that has waited longest.
+- **It can undo an agent.** `Ctrl-b u` shows what each turn changed in your project, whatever changed it (an edit, `rm -rf`, a script), and puts it back.
 - **It remembers.** 30 days of every pane, encrypted on disk. `keeptty search` finds text across all panes and agent conversations; `Ctrl-b t` scrubs a pane's past like a video.
 - **Agents never hold your real API keys** (Keyless): they get stand-ins, and a local relay swaps in the real key only for the host it belongs to.
 
-> Status: early (v0.1). macOS is the main platform and the best tested. Linux passes the same test suites in CI; treat it as a preview. Windows isn't supported.
+> Status: early (v0.2, [what changed](CHANGELOG.md)). macOS is the main platform and the best tested. Linux passes the same test suites in CI; treat it as a preview. Windows isn't supported.
 
 ## Install
 
@@ -22,6 +23,8 @@ curl -fsSL https://raw.githubusercontent.com/colorgpt/keeptty/main/install.sh | 
 ```
 
 This downloads the prebuilt binary for your Mac or Linux machine from [Releases](https://github.com/colorgpt/keeptty/releases), checks its SHA-256 and puts `keeptty` in `~/.local/bin` (set `KEEPTTY_INSTALL_DIR` to put it elsewhere).
+
+To update, run the same line again, then `keeptty upgrade`: your sessions move to the new version without stopping.
 
 Or build it from source with a Rust toolchain ([rustup.rs](https://rustup.rs)):
 
@@ -67,6 +70,7 @@ keeptty up
 | Claude Code conversations after a crash | gone | each pane resumes its own, with its flags |
 | Background work that was running | silently gone | listed, so you can start it again |
 | Which agent needs you | no idea | inbox with the question text, notifications |
+| Undo an agent's file changes | no | yes, per turn, `rm` included |
 | Search everything, time travel | no | yes, 30 days, encrypted |
 | Claude Code agent teams | yes (it *is* tmux) | yes, via a tmux-compatible shim |
 | Shift+Enter, true color, no flicker | needs config | works out of the box |
@@ -76,6 +80,7 @@ keeptty up
 
 - **Agent inbox.** States come from Claude Code's hooks, OSC 7501/9/777 notifications, the bell, or output activity. Desktop notifications carry the question when nothing is attached.
 - **Exact resume.** Inside keeptty, `claude` gets a known `--session-id`. After a restore, each pane runs `claude --resume <id>` with the same model and permission flags. A first prompt typed on the command line is never re-sent.
+- **Undo.** Before and after every agent turn, keeptty copies the project (encrypted, 7 days, in its own folder; your git is never touched). `Ctrl-b u` or `keeptty undo` puts a turn back, or only the files you choose; `keeptty redo` takes that back. Files that changed again later are left alone. It covers files in the project folder, not databases, pushes or `node_modules`.
 - **History, search, time travel.** `keeptty search "migration"`, `Ctrl-b /` inside the app, `Ctrl-b t` to scrub back, `keeptty replay -t %3 --at 14:02`, `keeptty export` to an asciinema recording.
 - **Privacy.** History is encrypted at rest (ChaCha20-Poly1305, key in the macOS Keychain or a 0600 file). Known token formats are scrubbed from the archive. `keeptty history off -t %3` keeps nothing from one pane.
 - **Keyless.** `keeptty keyless add openai --host api.openai.com` stores the key and prints a stand-in. `keeptty new --keyless` gives agents only stand-ins; other hosts get 403; real keys echoed back are masked. See [docs/keyless.md](docs/keyless.md).
@@ -90,7 +95,7 @@ The full list, measured numbers and honest limits are in [docs/features.md](docs
 
 ## Privacy
 
-keeptty sends nothing anywhere: no telemetry, no accounts, no network calls, except the Keyless relay forwarding your own agents' traffic. Everything stays in `~/Library/Application Support/keeptty` (macOS) or `~/.local/state/keeptty` (Linux).
+keeptty sends nothing anywhere: no telemetry, no accounts, no network calls, except the Keyless relay forwarding your own agents' traffic. Everything stays in `~/Library/Application Support/keeptty` (macOS) or `~/.local/state/keeptty` (Linux). That includes encrypted copies of the projects your agents work in, for undo: 7 days, up to 2 GB. `keeptty undo status` lists them; `undo.keep = false` in the settings turns it off.
 
 ## Free and open source, with paid plans planned
 
@@ -109,6 +114,7 @@ cargo build --release
 cd e2e && npm install && cd ..
 node e2e/e2e.mjs          # core: attach, split, kill -9 and restore, agent states (fake Claude)
 node e2e/history.mjs      # archive, search, time travel, export
+node e2e/undo.mjs         # undo: rm -rf, choosing files, two agents, a crash in mid-turn
 node e2e/team.mjs         # Claude agent team calls through the tmux shim (fake lead)
 node e2e/keyless.mjs      # Keyless with FAKE keys and a local fake API
 node e2e/m6.mjs           # config, keeptty up, encryption, MCP, passthrough, live upgrade

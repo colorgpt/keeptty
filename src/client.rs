@@ -329,7 +329,8 @@ pub fn hook(args: &[String]) -> Result<i32> {
         let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
         let msg = json!({ "op": "hook", "version": proto::VERSION, "pane": pane, "event": event, "data": data });
         let _ = proto::write_frame(&mut s, proto::JSON, msg.to_string().as_bytes());
-        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        // The daemon may hold a tool's hook until the project is copied (see undo_ui.rs).
+        let _ = s.set_read_timeout(Some(Duration::from_millis(4600)));
         let _ = proto::read_frame(&mut s);
     }
     Ok(0)
