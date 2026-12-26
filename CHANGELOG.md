@@ -12,7 +12,8 @@
 
 **Fixed**
 
-- `keeptty upgrade` could end every session when the computer was busy or another keeptty command ran at the same moment: the new version saw the old one's socket and quit. If you have 0.1.0, install 0.2.0 first and then run `keeptty upgrade`; the fix is in the version you move to.
+- `keeptty upgrade` could end every session when the computer was busy or another keeptty command ran at the same moment: the new version saw the old one's socket and quit. The fix is in the version you move to, so upgrading from 0.1.0 to 0.2.0 has it.
+- A window you typed in at the very moment of an upgrade stopped taking keys. Now nothing typed during an upgrade is lost. This fix is in the window itself, so it starts with windows you open with 0.2.0. If a window from 0.1.0 stops taking keys after the upgrade, close it and run `keeptty` again: your sessions are still there.
 
 **Update**
 

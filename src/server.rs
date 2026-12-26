@@ -238,6 +238,8 @@ pub struct Server {
     pub upgraded: Option<u64>,
     /// `keeptty upgrade`: the binary to hand everything to, at the end of this loop turn.
     pub upgrade_to: Option<std::path::PathBuf>,
+    /// The sessions are on their way to the new binary: windows attach to that one.
+    pub handing_over: bool,
     /// The Keyless relay's listening socket, handed over by an older daemon.
     pub handoff_relay: Option<std::net::TcpListener>,
     /// Undo: a thread per project, and tool hooks waiting for a copy (client, pane, since).
@@ -452,6 +454,7 @@ impl Server {
             pending_keyless: None,
             upgraded: None,
             upgrade_to: None,
+            handing_over: false,
             handoff_relay: None,
             undo_lanes: Default::default(),
             undo_held: Vec::new(),
@@ -557,7 +560,16 @@ impl Server {
             proto::JSON => {
                 let Ok(v) = serde_json::from_slice::<Value>(&data) else { return };
                 match v["op"].as_str().unwrap_or("") {
-                    "attach" => self.attach(cid, &v),
+                    "attach" if self.handing_over => {
+                        self.clients.remove(&cid); // it tries again, and gets the new server
+                    }
+                    "attach" => {
+                        self.attach(cid, &v);
+                        // From here on this server gets what is typed (see `Link` in client.rs).
+                        if let Some(c) = self.clients.get(&cid) {
+                            c.send_json(json!({ "op": "attached" }));
+                        }
+                    }
                     "cmd" => {
                         let (code, out) = self.command(&v);
                         if let Some(c) = self.clients.remove(&cid) {

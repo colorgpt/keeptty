@@ -90,6 +90,51 @@ impl Drop for RawMode {
     }
 }
 
+/// The window's side of the socket. During `keeptty upgrade` it keeps what you type until the
+/// new server has answered, so no key is lost and typing carries on by itself.
+struct Link {
+    sock: UnixStream,
+    held: Option<Vec<u8>>,
+}
+
+/// More than this typed or pasted during an upgrade is dropped.
+const HOLD_MAX: usize = 4 << 20;
+
+impl Link {
+    fn json(&mut self, v: &Value) -> std::io::Result<()> {
+        proto::write_frame(&mut self.sock, proto::JSON, v.to_string().as_bytes())
+    }
+
+    fn input(&mut self, data: &[u8]) {
+        if self.held.is_none() && proto::write_frame(&mut self.sock, proto::INPUT, data).is_ok() {
+            return;
+        }
+        // Being replaced, or gone (then the main loop ends the window).
+        let h = self.held.get_or_insert_default();
+        if h.len() + data.len() <= HOLD_MAX {
+            h.extend_from_slice(data);
+        }
+    }
+
+    /// The old server is about to be replaced. It waits for this answer: after it, no more keys
+    /// come from here, so it can't miss one.
+    fn hold(&mut self) {
+        let _ = self.json(&json!({ "op": "held" }));
+        self.held.get_or_insert_default();
+    }
+
+    /// The server answered: send it what was typed meanwhile.
+    fn release(&mut self) {
+        let Some(h) = self.held.take() else { return };
+        for (i, part) in h.chunks(16 * 1024).enumerate() {
+            if proto::write_frame(&mut self.sock, proto::INPUT, part).is_err() {
+                self.held = Some(h[i * 16 * 1024..].to_vec());
+                return;
+            }
+        }
+    }
+}
+
 const INIT: &[u8] = b"\x1b[?1049h\x1b[H\x1b[2J\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b]10;?\x07\x1b]11;?\x07";
 const RESET: &[u8] = b"\x1b[?2026l\x1b[=0;1u\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b[?7h\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l";
 
@@ -107,12 +152,12 @@ pub fn attach(args: &[String]) -> Result<i32> {
     let sock = connect(&p, pane.is_none())?;
     let session = crate::server::opt(args, "-t");
     let (cols, rows) = tty_size();
-    let writer = Arc::new(Mutex::new(sock.try_clone()?));
+    let link = Arc::new(Mutex::new(Link { sock: sock.try_clone()?, held: None }));
     let mut hello = json!({ "op": "attach", "version": proto::VERSION, "cols": cols, "rows": rows, "session": session, "cwd": cwd() });
     if let Some(pane) = &pane {
         hello["passthrough"] = json!(if pane.starts_with('%') { pane.clone() } else { format!("%{pane}") });
     }
-    proto::write_frame(&mut *writer.lock().unwrap(), proto::JSON, hello.to_string().as_bytes())?;
+    link.lock().unwrap().json(&hello)?;
 
     let raw = RawMode::enter()?;
     let mut out = std::io::stdout();
@@ -128,33 +173,29 @@ pub fn attach(args: &[String]) -> Result<i32> {
 
     // Keyboard and mouse -> daemon.
     {
-        let w = writer.clone();
+        let link = link.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 16 * 1024];
             let mut stdin = std::io::stdin();
             loop {
                 match stdin.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if proto::write_frame(&mut *w.lock().unwrap(), proto::INPUT, &buf[..n]).is_err() {
-                            break;
-                        }
-                    }
+                    Ok(n) => link.lock().unwrap().input(&buf[..n]),
                 }
             }
         });
     }
     // Window resizes -> daemon; SIGTERM/SIGHUP -> put the terminal back and leave.
     {
-        let w = writer.clone();
+        let link = link.clone();
         let mut signals = signal_hook::iterator::Signals::new([libc::SIGWINCH, libc::SIGTERM, libc::SIGHUP])?;
         let orig = raw.0;
         std::thread::spawn(move || {
             for s in signals.forever() {
                 if s == libc::SIGWINCH {
+                    let mut l = link.lock().unwrap();
                     let (c, r) = tty_size();
-                    let msg = json!({ "op": "resize", "cols": c, "rows": r }).to_string();
-                    let _ = proto::write_frame(&mut *w.lock().unwrap(), proto::JSON, msg.as_bytes());
+                    let _ = l.json(&json!({ "op": "resize", "cols": c, "rows": r }));
                 } else {
                     let mut o = std::io::stdout();
                     let _ = o.write_all(RESET);
@@ -176,17 +217,22 @@ pub fn attach(args: &[String]) -> Result<i32> {
         while let Ok(Some((kind, data))) = proto::read_frame(&mut r) {
             match kind {
                 proto::OUTPUT => {
+                    link.lock().unwrap().release();
                     out.write_all(&data)?;
                     out.flush()?;
                 }
                 proto::JSON => {
                     let v: Value = serde_json::from_slice(&data).unwrap_or(Value::Null);
+                    if v["op"] == "attached" {
+                        link.lock().unwrap().release();
+                    }
                     if v["op"] == "exit" {
                         why = v["msg"].as_str().unwrap_or("detached").to_string();
                         exited = true;
                         break;
                     }
                     if v["op"] == "reconnect" {
+                        link.lock().unwrap().hold();
                         upgrading = Some((Instant::now(), v));
                         break;
                     }
@@ -198,15 +244,17 @@ pub fn attach(args: &[String]) -> Result<i32> {
         let _ = since;
         std::thread::sleep(Duration::from_millis(150));
         let Ok(s) = UnixStream::connect(&p.sock) else { continue };
+        let Ok(w) = s.try_clone() else { continue };
+        let mut l = link.lock().unwrap();
+        l.sock = w;
+        l.held.get_or_insert_default();
         let (cols, rows) = tty_size();
         let mut msg = json!({ "op": "attach", "version": proto::VERSION, "cols": cols, "rows": rows, "session": v["session"], "cwd": cwd() });
         if let Some(pane) = v["pane"].as_str() {
             msg["passthrough"] = json!(pane);
             msg["screen_only"] = json!(true); // the scrollback is already on this terminal
         }
-        let Ok(w) = s.try_clone() else { continue };
-        *writer.lock().unwrap() = w;
-        if proto::write_frame(&mut *writer.lock().unwrap(), proto::JSON, msg.to_string().as_bytes()).is_err() {
+        if l.json(&msg).is_err() {
             continue;
         }
         r = s;

@@ -11,7 +11,7 @@
 //!
 //! If the new binary can't start, nothing changes: the old daemon keeps running.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -194,11 +194,40 @@ impl Server {
 
     /// Writes the handoff and `exec`s the new binary. Returns only if that failed.
     pub fn do_upgrade(&mut self, to: &Path, rx: &Receiver<Msg>) {
+        self.hand_over(to, rx);
+        // Still here, so this server carries on: it reads its terminals and takes windows again.
+        self.handing_over = false;
+        crate::pane::release_readers();
+    }
+
+    fn hand_over(&mut self, to: &Path, rx: &Receiver<Msg>) {
         // A copy of a project, or an undo, that is running finishes first.
         crate::undo_ui::settle(Duration::from_secs(8));
         log!("upgrade: handing over to {}", to.display());
+        self.handing_over = true;
+        let mut typing: HashSet<u32> = HashSet::new();
         for c in self.clients.values().filter(|c| c.attached) {
             c.send_json(json!({ "op": "reconnect", "session": c.session, "pane": c.passthrough.map(|p| format!("%{p}")) }));
+            typing.insert(c.id);
+        }
+        // Each window answers that it holds what is typed from now on. Until then keys still
+        // come here, and go to their programs. (Windows of 0.1.0 don't answer.)
+        let t0 = Instant::now();
+        while !typing.is_empty() && t0.elapsed() < Duration::from_millis(300) {
+            let Ok(m) = rx.recv_timeout(Duration::from_millis(10)) else { continue };
+            match &m {
+                Msg::Frame(cid, crate::proto::JSON, d) if typing.contains(cid) && serde_json::from_slice::<Value>(d).is_ok_and(|v| v["op"] == "held") => {
+                    typing.remove(cid);
+                }
+                Msg::Gone(cid) => {
+                    typing.remove(cid);
+                }
+                _ => {}
+            }
+            self.handle(m);
+        }
+        if self.quit {
+            return; // `kill-server` came in meanwhile
         }
         // Stop reading the terminals (what isn't read yet waits in the kernel for the new
         // daemon), then put everything already read onto the screens.
@@ -291,7 +320,6 @@ impl Server {
         let err = std::process::Command::new(to).arg("__daemon").arg("--handoff").exec();
         // Still here: the new binary didn't start. Undo and carry on.
         log!("upgrade: couldn't start {} ({err}); staying on this version", to.display());
-        crate::pane::release_readers();
         for &fd in &fds {
             keep_on_exec(fd, false);
         }

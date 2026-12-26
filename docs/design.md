@@ -104,11 +104,11 @@ A refusal says how to share ("ask the user to run `keeptty share -t %3`"). The s
 
 `keeptty upgrade [--to PATH]` (default: the binary you ran):
 1. The CLI checks the new binary answers `__handoff-version` with the same number.
-2. The daemon finishes this loop turn, feeds output already read onto the screens, tells attached windows to reconnect, syncs journals and saves state.
+2. The daemon finishes this loop turn, feeds output already read onto the screens, tells attached windows to reconnect and waits (0.3 s at most) until each has answered that it holds what you type from now on, syncs journals and saves state.
 3. For each pane it writes the screen (main screen with scrollback, plus the full-screen program's screen if one is up), the terminal modes (cursor keys, mouse, bracketed paste, focus, kitty flags), the shell's pid, the pane token, the agent and the keyless token into `handoff.json` (sealed).
 4. It clears close-on-exec on each terminal's file descriptor and on the Keyless relay's listening socket, then `exec`s the new binary in the same process. Same pid, so every shell is still its child and exit codes still arrive.
 5. The new daemon restores state, takes over each terminal by fd, rebuilds the screens, re-registers keyless tokens on the inherited socket (same port, so the shells' `HTTPS_PROXY` stays valid), and nudges the size so full-screen programs redraw. The handoff file is deleted.
-6. Attached windows reconnect within a fraction of a second, and passthrough windows reattach without re-sending scrollback.
+6. Attached windows reconnect within a fraction of a second and send what was typed meanwhile once the new server has answered, and passthrough windows reattach without re-sending scrollback.
 
 The new process knows from `--handoff` and the pid file that it is the server, so it takes the socket without asking whether one is running: a helper being started at that very moment can hold a copy of the old socket for a few milliseconds. (0.1.0 asked, and could quit there, ending every session.) Any other daemon that starts during a handoff waits for the new one. An agent's open turn, for undo, is handed over too.
 

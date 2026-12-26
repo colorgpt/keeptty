@@ -13,7 +13,8 @@
 //  6. MCP over stdio: initialize, tools, list/read/wait/send/run, permissions, prefix S
 //  7. passthrough attach: the pane alone, native scrollback, keys through, prefix d detaches
 //  8. live upgrade: same process, same shells, a running loop and a full-screen program carry on,
-//     attached windows (normal and passthrough) reconnect by themselves
+//     attached windows (normal and passthrough) reconnect by themselves, and nothing typed
+//     meanwhile is lost; an upgrade that can't start changes nothing
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -124,6 +125,32 @@ function mcpClient(callerPane) {
 }
 
 let w, pt;
+/** Types numbers without a pause into `cat > file` while keeptty is upgraded three times. */
+async function typeThrough(win, file, next) {
+  win.proc.write(`cat > ${file}\r`);
+  await waitFor(() => fs.existsSync(file));
+  let n = 0;
+  let stop = false;
+  const typing = (async () => {
+    while (!stop) {
+      n++;
+      win.proc.write(n % 20 ? `${n} ` : `${n}\r`);
+      await sleep(4);
+    }
+    win.proc.write('\r\x04');
+  })();
+  for (let i = 0; i < 3; i++) {
+    await new Promise((r) => spawn(BIN, ['upgrade', '--to', next], { env, stdio: 'ignore' }).on('close', r));
+    await sleep(200);
+  }
+  stop = true;
+  await typing;
+  const words = () => fs.readFileSync(file, 'utf8').split(/\s+/).filter(Boolean);
+  const all = Array.from({ length: n }, (_, i) => String(i + 1)).join(' ');
+  const ok = await waitFor(() => words().join(' ') === all, 6000);
+  return { ok, detail: `${n} numbers typed, ${words().length} arrived` };
+}
+
 try {
   // ---- 1. config ----
   fs.writeFileSync(CONFIG, 'prefix = "C-a"\nscrollback = 5000\n\n[bind]\ng = "split -t {pane} -- echo bound-key-ran"\n');
@@ -379,6 +406,8 @@ panes = [
   check('the passthrough window reconnected too', !pt.exited);
   pt.proc.write('echo after-upgrade-$((8*8))\r');
   check('keys still reach the pane after the upgrade', await pt.waitFor(/^after-upgrade-64$/m));
+  const typedPt = await typeThrough(pt, path.join(T, 'typed-pt.txt'), NEXT);
+  check('typing all through three upgrades loses nothing (passthrough window)', typedPt.ok, typedPt.detail);
   const tNow = lastTick(P1);
   const sh = run(['search', `tick-${tNow}`, '--panes']);
   check('history keeps recording after the upgrade', sh.status === 0 && sh.stdout.includes(`tick-${tNow}`), `tick-${tNow}: exit ${sh.status}`);
@@ -390,6 +419,20 @@ panes = [
     return p.cols !== 100 || p.rows !== 30 ? p : null;
   });
   check('the pane goes back to its place in the layout', !!back, back ? `${back.cols}x${back.rows}` : '');
+  const w3 = openWindow({ cols: 100, rows: 30, env, cwd: HOME, command: BIN, args: ['attach', '-t', 'typed'] });
+  await w3.waitFor(/\$ /);
+  const typedW = await typeThrough(w3, path.join(T, 'typed-w.txt'), NEXT);
+  check('typing all through three upgrades loses nothing (a normal window)', typedW.ok, typedW.detail);
+  // A binary that answers like keeptty, then can't be started.
+  const BROKEN = path.join(T, 'keeptty-broken');
+  fs.writeFileSync(BROKEN, '#!/bin/sh\ncase $1 in __handoff-version) echo 1 ;; --version) echo broken; chmod -x "$0" ;; esac\n', { mode: 0o755 });
+  const calm = state();
+  const failing = spawn(BIN, ['upgrade', '--to', BROKEN], { env, stdio: 'ignore' });
+  await waitFor(() => /couldn't start .*keeptty-broken/.test(fs.readFileSync(path.join(PH, 'keepttyd.log'), 'utf8')));
+  failing.kill();
+  w3.proc.write('echo still-here-$((6*7))\r');
+  check('an upgrade that can\'t start leaves everything running, windows too', (await w3.waitFor(/still-here-42/)) && state().pid === calm.pid && state().upgraded === calm.upgraded);
+  await w3.kill();
   check('the log records the handover', /took over \d+ running panes/.test(fs.readFileSync(path.join(PH, 'keepttyd.log'), 'utf8')));
   check('the handoff file is gone', !fs.existsSync(path.join(PH, 'handoff.json')));
 } catch (e) {
