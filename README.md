@@ -1,6 +1,6 @@
 # keeptty
 
-**tmux, rebuilt for people who run many coding agents.** [Website](https://www.colorgpt.io/keeptty)
+**tmux, rebuilt for people who run many coding agents.** [Website](https://www.colorgpt.io/keeptty) · [Try it in your browser](https://www.colorgpt.io/keeptty/tutorial)
 
 [![keeptty with three agents in one terminal; one of them is marked "needs you". Select to watch the 40 second demo.](https://www.colorgpt.io/keeptty/media/poster.jpg)](https://www.colorgpt.io/keeptty)
 
@@ -36,6 +36,8 @@ keeptty                      # start or attach to your session
 ```
 
 Then use the tmux keys after `Ctrl-b`: `%` and `"` split, arrows move, `c` new window, `n`/`p` next/previous, `z` zoom, `x` close, `[` scroll, `d` detach. `Ctrl-b ?` lists everything.
+
+New to this? The [tutorial](https://www.colorgpt.io/keeptty/tutorial) is eight short lessons you play in the browser, with nothing to install.
 
 Describe a project's layout once and bring it up with one command. Each `worktree` pane gets its own git worktree on its own branch, so parallel agents never edit the same checkout:
 
