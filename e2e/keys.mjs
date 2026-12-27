@@ -107,9 +107,9 @@ const parts = [
     check('the agent that waits says what it asks', /● claude needs you \d+s: .*permission/.test(o.rows[2]), o.rows[2]);
     check('the others say what they do', /… claude working \d+s/.test(o.rows[3]) && /✓ claude done \d+s/.test(o.rows[5]), o.rows.join('\n'));
     check('a session says how many wait in it', /1 needs you.*1 working/.test(o.rows[0]) && /1 done/.test(o.rows[4]), o.rows.join('\n'));
-    check('it shows on the screen', (await w.waitFor(/claude needs you/, 2000)) && /shop-api/.test(w.text()) && /\(5\)/.test(w.text()), w.text());
+    check('it shows on the screen', (await w.waitFor(/claude needs you/, 2000)) && (await w.waitFor(/shop-api/, 4000)) && (await w.waitFor(/\(5\)/, 4000)), w.text());
     await press(w, 'Down');
-    check('under the list: what the chosen window shows right now', await w.waitFor(/fake claude args[\s\S]*Claude needs/, 2000) || /├─ %\d+/.test(w.text()), w.text());
+    check('under the list: what the chosen window shows right now', await w.waitFor(/[├─] %\d+[\s\S]*fake claude args/, 4000), w.text());
     fs.mkdirSync(OUT, { recursive: true });
     w.saveHtml(path.join(OUT, 'keys-list.html'), 'keeptty: Ctrl-b w, every window with what its agent is doing', [new RegExp(os.userInfo().username, 'i')]);
     await press(w, 'Esc ~100');
@@ -121,22 +121,22 @@ const parts = [
     await sleep(150);
     check('Ctrl may still be held: Ctrl-b Ctrl-w', over()?.what === 'Windows');
     for (const c of 'needs') w.proc.write(c);
-    await sleep(200);
+    await until((j) => j.over[0]?.typed === 'needs');
     o = over();
     check('typing narrows it', o.typed === 'needs' && o.rows.length === 1 && o.sel === 0, JSON.stringify(o));
-    check('…and shows what was typed', /windows needs▏/.test(w.text()), w.text().split('\n')[0]);
+    check('…and shows what was typed', (await w.waitFor(/windows needs▏/, 4000)), w.text().split('\n')[0]);
     await press(w, 'Enter ~150');
     check('Enter goes there', now() === `main:1.%${w1}`, now());
     check('the letters never reach a program', !/needs$/m.test(text(j.sessions[0].windows[0].active)));
 
     await press(w, 'C-b w');
     for (const c of 'shop two') w.proc.write(c);
-    await sleep(150);
+    await until((j) => j.over[0]?.typed === 'shop two');
     check('every word counts: folder and session', over().rows.length === 1 && /^two/.test(over().rows[0]), over().rows.join('\n'));
     await press(w, 'C-w C-w ~50');
     check('Ctrl-w takes back a word', over().typed === '', over().typed);
     await press(w, 'z z z ~100');
-    check('nothing matches: it says so', over().rows.length === 0 && /nothing matches/.test(w.text()));
+    check('nothing matches: it says so', over().rows.length === 0 && (await w.waitFor(/nothing matches/, 4000)));
     await press(w, 'Enter BSpace BSpace BSpace ~50 t w o ~50 Enter ~150');
     check('a window of another session: that session shows', now() === `two:0.%${other}`, now());
 
@@ -156,7 +156,7 @@ const parts = [
     o = over();
     check('a window closes while the list is open: the choice stays on its line', /^2: .*claude working/.test(at) && o.rows.length === 5 && /^1: .*claude working/.test(o.rows[o.sel]), `${at}\n${o.rows.join('\n')} sel ${o.sel}`);
     await press(w, 'Home Down Down C-x ~100');
-    check('Ctrl-x asks before it closes a window', /close window 1:.*\? \(claude is running\) \(y\/n\)/.test(w.text()), last(w.text()));
+    check('Ctrl-x asks before it closes a window', (await w.waitFor(/close window 1:.*\? \(claude is running\) \(y\/n\)/, 4000)), last(w.text()));
     await press(w, 'n ~50');
     check('…n keeps it', over()?.rows.length === 5);
     await press(w, 'C-x y ~250');
@@ -169,11 +169,26 @@ const parts = [
     check('→ shows the panes of a window', o.rows.length === 6 && /0: /.test(o.rows[4]), o.rows.join('\n'));
     await press(w, 'Down Enter ~150');
     check('…and Enter goes to one', now() === `two:0.%${other}`, now());
-    await press(w, 'C-b w');
+    // How long it takes to show, ten times over a few seconds: nothing may hold the server up.
+    const listed = () => /windows type to narrow[\s\S]*0: zsh/.test(w.text());
+    const took = [];
+    for (let i = 0; i < 10; i++) {
+      if (i) {
+        w.proc.write('\x1b');
+        for (let t = Date.now(); listed() && Date.now() - t < 4000; ) await sleep(5);
+        await sleep(100);
+      }
+      const t0 = Date.now();
+      w.proc.write('\x02w');
+      while (!listed() && Date.now() - t0 < 4000) await sleep(3);
+      took.push(Date.now() - t0);
+    }
+    console.log(`      the list took ${took.join(' ')} ms to show`);
+    check('the list shows at once', Math.max(...took) < 1000 && took.sort((a, b) => a - b)[4] < 150, `${took.join(' ')} ms\n${w.text()}`);
     const line = w.text().split('\n').findIndex((l) => /0: zsh/.test(l));
     w.proc.write(`\x1b[<0;20;${line + 1}M\x1b[<0;20;${line + 1}m`);
     await sleep(150);
-    check('a click chooses a line', over()?.sel === 1, JSON.stringify(over()));
+    check('a click chooses a line', over()?.sel === 1, `line ${line} ${JSON.stringify(over())}\n${w.text()}`);
     w.proc.write(`\x1b[<0;20;${line + 1}M\x1b[<0;20;${line + 1}m`);
     await sleep(200);
     check('a click on the chosen line goes there', !over() && now().startsWith('main:0'), now());
@@ -184,7 +199,7 @@ const parts = [
     await press(w, 'Enter ~150');
     check('…and goes there', now().startsWith('two:0'), now());
     await press(w, 'C-b f ~50 "no such text at all" Enter ~200');
-    check('…or says that there is none', !over() && /no window has/.test(w.text()), last(w.text()));
+    check('…or says that there is none', !over() && (await w.waitFor(/no window has/, 4000)), last(w.text()));
 
     w.proc.resize(44, 9);
     w.term.resize(44, 9);
@@ -199,13 +214,13 @@ const parts = [
     const w = await open();
     await press(w, 'C-b ? ~50');
     const all = over();
-    check('Ctrl-b ? lists every key', all?.kind === 'text' && all.lines > 60 && /arrows/.test(w.text() + '') === /arrows/.test(w.text()), JSON.stringify(all));
-    check('…under headings', /Agents/.test(w.text()) && /Windows/.test(w.text()), w.text());
+    check('Ctrl-b ? lists every key', all?.kind === 'text' && all.lines > 60, JSON.stringify(all));
+    check('…under headings', (await w.waitFor(/Agents/, 4000)) && (await w.waitFor(/Windows/, 4000)), w.text());
     w.saveHtml(path.join(OUT, 'keys-help.html'), 'keeptty: Ctrl-b ?, every key');
     await press(w, 'NPage ~50');
     check('…and scrolls', over().top > 10);
     await press(w, 's p l i t ~50');
-    check('typing narrows it', over().typed === 'split' && over().lines < 5 && /side by side/.test(w.text()), w.text());
+    check('typing narrows it', over().typed === 'split' && over().lines < 5 && (await w.waitFor(/side by side/, 4000)), w.text());
     await press(w, 'Esc ~50');
     check('Esc closes it', !over());
     await press(w, 'C-b ? ~50 q ~50');
@@ -213,11 +228,11 @@ const parts = [
     await press(w, 'C-b ? ~50 C-b c ~200');
     check('Ctrl-b works while it is open', !over() && json().sessions[0].windows.length === 2);
     await press(w, 'C-b M-9 ~50');
-    check('an unknown key says so', /unknown key after C-b/.test(w.text()), last(w.text()));
+    check('an unknown key says so', (await w.waitFor(/unknown key after C-b/, 4000)), last(w.text()));
     await press(w, 'C-b S-Up ~50');
-    check('Shift-arrows say why there is nothing to do', /always fits/.test(w.text()), last(w.text()));
+    check('Shift-arrows say why there is nothing to do', (await w.waitFor(/always fits/, 4000)), last(w.text()));
     await press(w, 'C-b i ~50');
-    check('Ctrl-b i says where you are', /\[main\] 1:zsh, current pane 0 - \(\d\d:\d\d \d\d-\w+-\d\d\)/.test(w.text()), last(w.text()));
+    check('Ctrl-b i says where you are', (await w.waitFor(/\[main\] 1:zsh, current pane 0 - \(\d\d:\d\d \d\d-\w+-\d\d\)/, 4000)), last(w.text()));
     await press(w, 'C-b ~ ~50'.replace(' ~ ', ' \u007e '));
     check('Ctrl-b ~ lists what it told you', over()?.title === 'messages, newest first' && over().lines >= 3, JSON.stringify(over()));
     await press(w, 'Esc');
@@ -227,32 +242,32 @@ const parts = [
   part('command line', '', async ({ open, over, check, json, now, text, run }) => {
     const w = await open();
     await press(w, 'C-b : s p l Tab ~50');
-    check('Tab completes', /:split-window ▏/.test(w.text()), last(w.text()));
+    check('Tab completes', (await w.waitFor(/:split-window ▏/, 4000)), last(w.text()));
     await press(w, '- h Enter ~250');
     check('Enter runs it', json().sessions[0].windows[0].panes.length === 2);
     await press(w, 'C-b : Up ~50');
-    check('↑ brings back the last one', /:split-window -h▏/.test(w.text()), last(w.text()));
+    check('↑ brings back the last one', (await w.waitFor(/:split-window -h▏/, 4000)), last(w.text()));
     await press(w, 'Left Left BSpace ~50 Esc');
     await press(w, 'C-b : s w a Tab ~50');
-    check('several match: it lists them', /swap-pane  swap-window/.test(w.text()) || /:swap-▏/.test(w.text()), last(w.text()));
+    check('several match: it lists them', (await w.waitFor(/swap-pane  swap-window|:swap-▏/, 4000)), last(w.text()));
     await press(w, 'Esc C-b : "frobnicate now" Enter ~50');
-    check('an unknown command says so', /unknown command: frobnicate/.test(w.text()), last(w.text()));
+    check('an unknown command says so', (await w.waitFor(/unknown command: frobnicate/, 4000)), last(w.text()));
     await press(w, 'C-b : "bind-key x kill-pane" Enter ~50');
-    check('bind-key points to the settings', /C-b C opens it/.test(w.text()), last(w.text()));
+    check('bind-key points to the settings', (await w.waitFor(/C-b C opens it/, 4000)), last(w.text()));
     await press(w, 'C-b : "set -g status off" Enter ~50');
-    check('an option that does nothing says so', /no `status` option/.test(w.text()), last(w.text()));
+    check('an option that does nothing says so', (await w.waitFor(/no `status` option/, 4000)), last(w.text()));
     await press(w, 'C-b : "list-panes" Enter ~50');
     check('a longer answer opens a box', over()?.kind === 'text' && over().lines === 2, JSON.stringify(over()));
     await press(w, 'Esc C-b : "inbox" Enter ~50');
-    check("the keeptty command's commands work too", /No agent is waiting/.test(w.text()), last(w.text()));
+    check("the keeptty command's commands work too", (await w.waitFor(/No agent is waiting/, 4000)), last(w.text()));
     await press(w, 'C-b : "kill-server" Enter ~50');
-    check('kill-server asks first', /close every session and stop keeptty\?/.test(w.text()), last(w.text()));
+    check('kill-server asks first', (await w.waitFor(/close every session and stop keeptty\?/, 4000)), last(w.text()));
     await press(w, 'n ~50');
     check('…and n keeps everything', json().sessions.length === 1);
     await press(w, 'C-b :');
     w.proc.write('\x1b[200~rename-window a\nb\n\x1b[201~');
     await sleep(100);
-    check('a pasted line break is not Enter', /:rename-window a b▏/.test(w.text()), last(w.text()));
+    check('a pasted line break is not Enter', (await w.waitFor(/:rename-window a b▏/, 4000)), last(w.text()));
     await press(w, 'Enter ~100');
     check('…it waits for yours', json().sessions[0].windows[0].name === 'a', JSON.stringify(json().sessions[0].windows[0].name));
     await press(w, 'C-b , C-u Enter ~50');
@@ -270,16 +285,17 @@ const parts = [
     const w = await open();
     await press(w, 'C-b % ~150 C-b c C-b c ~200 C-b 0 C-b < ~50');
     let o = over();
-    check('Ctrl-b < is a menu for the window', o?.kind === 'menu' && o.items.includes('move it to the right') && /rename it/.test(w.text()), JSON.stringify(o));
+    check('Ctrl-b < is a menu for the window', o?.kind === 'menu' && o.items.includes('move it to the right') && (await w.waitFor(/rename it/, 4000)), JSON.stringify(o));
     const first = o.sel;
     await press(w, 'Down Up ~50');
     check('arrows move', over().sel === first);
     await press(w, 'X ~50');
-    check('closing asks first', /close window 0:zsh\? \(2 panes\) \(y\/n\)/.test(w.text()), last(w.text()));
+    check('closing asks first', (await w.waitFor(/close window 0:zsh\? \(2 panes\) \(y\/n\)/, 4000)), last(w.text()));
     await press(w, 'n C-b > ~50');
     o = over();
     check('Ctrl-b > is a menu for the pane', o?.kind === 'menu' && o.items.includes('fill the window'), JSON.stringify(o));
     w.saveHtml(path.join(OUT, 'keys-menu.html'), 'keeptty: Ctrl-b >, a menu for the pane');
+    await w.waitFor(/fill the window/, 4000);
     const y = w.text().split('\n').findIndex((l) => /fill the window/.test(l));
     const x = w.text().split('\n')[y].indexOf('fill');
     w.proc.write(`\x1b[<0;${x + 1};${y + 1}M\x1b[<0;${x + 1};${y + 1}m`);
@@ -333,12 +349,12 @@ const parts = [
       await press(zsh, '"echo typed-after" Enter');
       check('…and typing works', await zsh.waitFor(/\ntyped-after/, 3000), zsh.text());
       await press(zsh, 'C-b C-z');
-      const again = await zsh.waitFor(/suspended/, 4000);
+      const again = await zsh.waitFor(/suspended[\s\S]*suspended/, 4000); // the first one is still there
       zsh.proc.write('fg\r');
       check('a second time too', again && (await zsh.waitFor(/\[main\]/, 4000)));
       await press(zsh, 'C-b d');
       check('detach still ends it', await zsh.waitFor(/keeptty: detached/, 4000), zsh.text());
-      check('the shell gets its terminal back', (zsh.proc.write('stty -a | head -3\r'), await zsh.waitFor(/icanon isig|lflags: icanon/, 3000)), zsh.text());
+      check('the shell gets its terminal back', (zsh.proc.write('stty -a\r'), await zsh.waitFor(/\sicanon\s/, 4000)) && /\sisig\s/.test(zsh.text()), zsh.text());
     } finally {
       zsh.kill();
     }
@@ -349,10 +365,10 @@ const parts = [
     const w2 = await open({ args: ['attach', '-t', 'other'] });
     await until((j) => j.clients === 2);
     await press(w1, 'C-b w ~50');
-    check('a list opens only where you asked', json().over.length === 1 && /windows/.test(w1.text().split('\n')[0]) && !/windows/.test(w2.text().split('\n')[0]));
+    check('a list opens only where you asked', json().over.length === 1 && (await w1.waitFor(/ windows type to narrow/, 4000)) && !/windows/.test(w2.text().split('\n')[0]));
     await press(w1, 'Esc C-b D ~50');
     let o = json().over[0];
-    check('Ctrl-b D lists the terminals attached', o.what === 'Clients' && o.rows.length === 2 && /\(this one\)/.test(o.rows[0]) && /ttys?\d+/.test(o.rows[0]), JSON.stringify(o));
+    check('Ctrl-b D lists the terminals attached', o.what === 'Clients' && o.rows.length === 2 && /\(this one\)/.test(o.rows[0]) && /(ttys?|pts\/)\d+/.test(o.rows[0]), JSON.stringify(o));
     await press(w1, 'Esc C-b ) ~150');
     let j = json();
     check('Ctrl-b ) moves only this window', j.attached.filter((s) => s === 'other').length === 2, j.attached.join(' '));
@@ -374,28 +390,28 @@ const parts = [
     await press(w, 'C-b x ~50 y ~100');
     check('"" makes a key do nothing', json().sessions[0].windows.length === 3 && !/y\/n/.test(w.text()));
     await press(w, 'C-b ? ~50');
-    check('your keys are in the help', /Yours \(config\.toml\)[\s\S]*split-window -h/.test(w.text()), w.text());
+    check('your keys are in the help', (await w.waitFor(/Yours \(config\.toml\)[\s\S]*split-window -h/, 4000)), w.text());
     await press(w, 'Esc C-b t ~100 q ~50');
     check("keeptty's keys: Ctrl-b t is time travel", !over());
     // The editor: first a mistake, then a good file.
     await press(w, 'C-b C');
     const back = await w.waitFor(/Enter: back to the file/, 5000);
-    check('Ctrl-b C opens the settings; a mistake is shown', back && /tmux_kees/.test(w.text()), w.text());
+    check('Ctrl-b C opens the settings; a mistake is shown', back && (await w.waitFor(/tmux_kees/, 4000)), w.text());
     w.proc.write('\r');
     const j = await until((s) => s.sessions[0].windows.length === 3);
     check('…fixed, the window closes by itself', j.sessions[0].windows.length === 3 && fs.readFileSync(env.KEEPTTY_CONFIG, 'utf8').includes('tmux_keys = true'), w.text());
     await press(w, 'C-b t ~50');
     check('…and the settings work at once: Ctrl-b t is the clock', over()?.kind === 'clock', JSON.stringify(over()));
     await press(w, 'Esc C-b / c ~50');
-    check('Ctrl-b / says what a key does', /c: new window \(new-window\)/.test(w.text()), last(w.text()));
+    check('Ctrl-b / says what a key does', (await w.waitFor(/c: new window \(new-window\)/, 4000)), last(w.text()));
     await press(w, 'C-b T ~100');
     check('time travel is still there, on T', Object.values(json().panes).some((p) => p.travel_at), last(w.text()));
     await press(w, 'q C-b F ~50');
-    check('…and search on F', /search all history/.test(w.text()), last(w.text()));
+    check('…and search on F', (await w.waitFor(/search all history/, 4000)), last(w.text()));
     await press(w, 'Esc C-b w ~50 / z s h ~50');
     check('in the list, / starts narrowing', over()?.typed === 'zsh', JSON.stringify(over()));
     await press(w, 'Esc C-b g ~50');
-    check('g goes to the waiting agent', /no agent is waiting/.test(w.text()), last(w.text()));
+    check('g goes to the waiting agent', (await w.waitFor(/no agent is waiting/, 4000)), last(w.text()));
     w.saveHtml(path.join(OUT, 'keys-settings.html'), 'keeptty with tmux_keys = true');
   }, { EDITOR: path.join(T, 'editor') }),
 
@@ -449,7 +465,7 @@ const parts = [
     await press(w, 'Esc C-b M-n ~100');
     check('…until you go there', !json().sessions[0].windows[0].bell && json().sessions[0].active === 0 && !/0:zsh!/.test(w.text()));
     await press(w, 'C-b M-n ~50');
-    check('nothing else rings: it says so', /no other window is waiting/.test(w.text()), last(w.text()));
+    check('nothing else rings: it says so', (await w.waitFor(/no other window is waiting/, 4000)), last(w.text()));
   }),
 ];
 // The settings part's "editor": writes a mistake the first time, a good file the second.
