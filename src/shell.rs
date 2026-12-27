@@ -53,6 +53,10 @@ pub fn pane_env(cmd: &mut CommandBuilder, p: &Paths, pane: u32, token: &str) {
     cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
     cmd.env("KEEPTTY", p.sock.to_string_lossy().as_ref());
     cmd.env("KEEPTTY_HOME", p.home.to_string_lossy().as_ref());
+    // Settings kept somewhere else: `keeptty config` in a pane means the same file.
+    if let Some(c) = std::env::var_os("KEEPTTY_CONFIG").filter(|c| !c.is_empty()) {
+        cmd.env("KEEPTTY_CONFIG", c);
+    }
     cmd.env("KEEPTTY_PANE", pane.to_string());
     cmd.env("KEEPTTY_BIN", p.bin.to_string_lossy().as_ref());
     cmd.env("KEEPTTY_HOOKS", p.hooks.to_string_lossy().as_ref());

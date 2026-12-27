@@ -55,6 +55,8 @@ struct Req {
     cwd: String,
     stdin: Option<String>,
     env: Vec<(String, String)>,
+    /// `cid` is a person's window (a key, or the `Ctrl-b :` line), not a program's request.
+    person: bool,
 }
 
 enum Reply {
@@ -141,6 +143,7 @@ const COMMANDS: &[(&str, &[&str], &str, &str)] = &[
     ("kill-window", &["killw"], "a", "t"),
     ("last-pane", &["lastp"], "deZ", "t"),
     ("last-window", &["last"], "", "t"),
+    ("list-keys", &["lsk"], "1aN", "PT"),
     ("list-buffers", &["lsb"], "", "Ff"),
     ("list-clients", &["lsc"], "", "Fft"),
     ("list-panes", &["lsp"], "as", "Fft"),
@@ -148,15 +151,21 @@ const COMMANDS: &[(&str, &[&str], &str, &str)] = &[
     ("list-windows", &["lsw"], "a", "Fft"),
     ("load-buffer", &["loadb"], "w", "bt"),
     ("move-pane", &["movep"], "bdfhv", "lpst"),
+    ("move-window", &["movew"], "abdr", "st"),
     ("new-session", &["new"], "AdDEPX", "cefFnstxy"),
     ("new-window", &["neww"], "abdkPS", "cefFnt"),
+    ("next-layout", &["nextl"], "", "t"),
     ("next-window", &["next"], "a", "t"),
     ("paste-buffer", &["pasteb"], "dpr", "bst"),
+    ("previous-layout", &["prevl"], "", "t"),
     ("previous-window", &["prev"], "a", "t"),
     ("refresh-client", &["refresh"], "cDlLRSU", "ACBfFt"),
     ("rename-session", &["rename"], "", "t"),
     ("rename-window", &["renamew"], "", "t"),
     ("resize-pane", &["resizep"], "DLMRTUZ", "txy"),
+    ("respawn-pane", &["respawnp"], "k", "cet"),
+    ("respawn-window", &["respawnw"], "k", "cet"),
+    ("rotate-window", &["rotatew"], "DUZ", "t"),
     ("save-buffer", &["saveb"], "a", "b"),
     ("select-layout", &["selectl"], "Enop", "t"),
     ("select-pane", &["selectp"], "DdeLlMmRUZ", "PTt"),
@@ -174,6 +183,7 @@ const COMMANDS: &[(&str, &[&str], &str, &str)] = &[
     ("split-window", &["splitw"], "bdfhIPvZ", "cefFlpt"),
     ("start-server", &["start"], "", ""),
     ("swap-pane", &["swapp"], "dDUZ", "st"),
+    ("swap-window", &["swapw"], "d", "st"),
     ("switch-client", &["switchc"], "ElnprZ", "ctT"),
     ("wait-for", &["wait"], "LSU", ""),
     ("bind-key", &["bind"], "nr", "NTt"),
@@ -182,12 +192,24 @@ const COMMANDS: &[(&str, &[&str], &str, &str)] = &[
 ];
 
 /// Commands keeptty doesn't do yet; they fail with a clear message instead of "unknown".
+/// (Lists, prompts and pane numbers do work for a person: see binds.rs.)
 const UNSUPPORTED: &[&str] = &[
     "display-popup", "popup", "display-menu", "menu", "run-shell", "run", "if-shell", "if", "choose-tree",
-    "choose-buffer", "choose-client", "command-prompt", "confirm-before", "respawn-pane", "respawnp",
-    "respawn-window", "respawnw", "pipe-pane", "pipep", "link-window", "move-window", "swap-window",
-    "rotate-window", "resize-window", "lock-server", "lock-session", "lock-client",
+    "choose-buffer", "choose-client", "command-prompt", "confirm-before", "confirm", "pipe-pane", "pipep", "link-window",
+    "linkw", "unlink-window", "unlinkw", "resize-window", "resizew", "lock-server", "lock-session", "lock-client",
+    "clock-mode", "customize-mode", "display-panes", "displayp", "find-window", "findw", "show-messages", "showmsgs",
+    "suspend-client", "suspendc", "send-prefix",
 ];
+
+/// Does tmux have a command by this name (or short name)?
+pub fn knows(name: &str) -> bool {
+    lookup(name).is_some() || UNSUPPORTED.contains(&name)
+}
+
+/// The full names of the commands keeptty answers.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    COMMANDS.iter().map(|c| c.0)
+}
 
 fn lookup(name: &str) -> Option<&'static (&'static str, &'static [&'static str], &'static str, &'static str)> {
     if let Some(c) = COMMANDS.iter().find(|c| c.0 == name || c.1.contains(&name)) {
@@ -388,6 +410,13 @@ pub fn styled_segments(text: &str) -> Vec<(String, C, u16)> {
     out
 }
 
+/// The tmux options that change something in keeptty. Programs may set any other one (it is
+/// remembered); a person is told that it does nothing.
+const OPTIONS: &[&str] = &[
+    "pane-border-status", "pane-border-format", "pane-border-style", "pane-active-border-style", "window-style",
+    "main-pane-width", "main-pane-height", "remain-on-exit", "repeat-time", "display-panes-time",
+];
+
 /// Option defaults, for `show-options` (programs ask for `prefix` and `mouse`).
 fn default_option(name: &str) -> Option<String> {
     Some(
@@ -407,6 +436,7 @@ fn default_option(name: &str) -> Option<String> {
             "mode-keys" | "status-keys" => "emacs",
             "display-time" => "750",
             "repeat-time" => "500",
+            "display-panes-time" => "1000",
             "buffer-limit" => "50",
             "status-position" => "bottom",
             "window-style" | "window-active-style" | "pane-border-style" => "default",
@@ -515,8 +545,12 @@ impl Server {
             "{end}" | "$" => return Some(s.windows.len() - 1),
             "{next}" | "+" => return Some((s.active + 1) % s.windows.len()),
             "{previous}" | "-" => return Some((s.active + s.windows.len() - 1) % s.windows.len()),
-            "{last}" | "!" => return Some(s.active),
+            "{last}" | "!" => return s.last_window(),
             _ => {}
+        }
+        if let Some(n) = w.strip_prefix(['+', '-']).and_then(|n| n.parse::<usize>().ok()) {
+            let len = s.windows.len();
+            return Some(if w.starts_with('+') { s.active + n } else { s.active + len - n % len } % len);
         }
         s.windows.iter().position(|x| x.name.as_deref() == Some(w)).or_else(|| s.windows.iter().position(|x| self.window_name(x) == w))
     }
@@ -535,7 +569,7 @@ impl Server {
         }
         let i = leaves.iter().position(|&x| x == w.active).unwrap_or(0);
         match p {
-            "{last}" | "!" | "{marked}" | "~" => Some(w.active),
+            "{last}" | "!" => w.last_pane(),
             "{next}" | "+" => leaves.get((i + 1) % leaves.len()).copied(),
             "{previous}" | "-" => leaves.get((i + leaves.len() - 1) % leaves.len()).copied(),
             "{top}" | "{left}" | "{top-left}" => leaves.first().copied(),
@@ -551,6 +585,11 @@ impl Server {
         let t = t.unwrap_or("").trim();
         if t.is_empty() || t == "{current}" || t == "=" {
             return cur.ok_or_else(|| "no current target".to_string());
+        }
+        if t == "~" || t == "{marked}" {
+            let pane = self.marked.filter(|id| self.panes.contains_key(id)).ok_or("no marked pane")?;
+            let (si, wi) = self.find_pane(pane).ok_or("no marked pane")?;
+            return Ok(Ctx { si, wi, pane });
         }
         let t = t.strip_prefix('=').unwrap_or(t);
         if let Some(id) = t.strip_prefix('%').and_then(|n| n.parse::<u32>().ok()) {
@@ -604,6 +643,15 @@ impl Server {
             }
         }
         self.find_session(t).map(|si| self.ctx_session(si)).ok_or_else(|| format!("can't find {}: {t}", if want == Want::Pane { "pane" } else { "window" }))
+    }
+
+    /// The source of join-pane, swap-pane and swap-window: `-s`, else the marked pane,
+    /// else the current one.
+    fn source(&self, s: Option<&str>, want: Want, cur: Option<Ctx>) -> Result<Ctx, String> {
+        match s {
+            None if self.marked.is_some_and(|id| self.find_pane(id).is_some()) => self.resolve(Some("~"), want, cur),
+            _ => self.resolve(s, want, cur),
+        }
     }
 
     // ---------- formats ----------
@@ -762,7 +810,16 @@ impl Server {
             "window_active" => b(c.wi == s.active),
             "window_panes" => leaves.len().to_string(),
             "window_zoomed_flag" => b(w.zoomed),
-            "window_flags" => format!("{}{}", if c.wi == s.active { "*" } else { "" }, if w.zoomed { "Z" } else { "" }),
+            "window_flags" => {
+                let marked = self.marked.is_some_and(|id| w.layout.contains(id));
+                let place = if c.wi == s.active { "*" } else if s.last_window() == Some(c.wi) { "-" } else { "" };
+                format!("{place}{}{}{}", if w.bell { "!" } else { "" }, if marked { "M" } else { "" }, if w.zoomed { "Z" } else { "" })
+            }
+            "window_bell_flag" => b(w.bell),
+            "window_last_flag" => b(s.last_window() == Some(c.wi)),
+            "pane_last" => b(w.last_pane() == Some(c.pane)),
+            "pane_marked" => b(self.marked == Some(c.pane)),
+            "pane_marked_set" => b(self.marked.is_some()),
             "window_layout" | "window_visible_layout" => String::new(),
             "pane_id" => format!("%{}", c.pane),
             "pane_index" => leaves.iter().position(|&x| x == c.pane).unwrap_or(0).to_string(),
@@ -786,7 +843,7 @@ impl Server {
             "pane_dead" => b(p.is_some_and(|p| !p.alive)),
             "pane_in_mode" => b(p.is_some_and(|p| p.scroll_mode)),
             "pane_mode" => if p.is_some_and(|p| p.scroll_mode) { "copy-mode".into() } else { String::new() },
-            "pane_marked" | "pane_synchronized" | "pane_input_off" | "pane_pipe" => "0".into(),
+            "pane_synchronized" | "pane_input_off" | "pane_pipe" => "0".into(),
             "pane_tty" => String::new(),
             "pane_start_command" => String::new(),
             "pane_format" | "window_format" | "session_format" => "1".into(),
@@ -834,6 +891,7 @@ impl Server {
             cwd: v["cwd"].as_str().map(String::from).unwrap_or_else(shell::home),
             stdin: v["stdin"].as_str().map(String::from),
             env,
+            person: false,
         };
         eprintln!(
             "[{}] tmux from {}: {}",
@@ -843,7 +901,9 @@ impl Server {
         );
         let mut out = String::new();
         for cmd in split_commands(&args) {
-            match self.tmux_one(&req, &cmd) {
+            let r = self.tmux_one(&req, &cmd);
+            self.note_focus();
+            match r {
                 Ok(Reply::Out(s)) => out.push_str(&s),
                 Ok(Reply::Defer) => return None,
                 Err(e) => {
@@ -856,16 +916,52 @@ impl Server {
         Some((0, out, String::new()))
     }
 
+    /// The pane a target means for the person at window `cid`.
+    pub fn place(&self, cid: u32, target: Option<&str>) -> Result<Ctx, String> {
+        self.resolve(target, Want::Pane, self.current(self.active_pane(cid)))
+    }
+
+    /// Runs one tmux command for the person at window `cid`; returns what it prints.
+    pub fn tmux_for(&mut self, cid: u32, cmd: &[String]) -> Result<String, String> {
+        let caller = self.active_pane(cid);
+        let cwd = caller.map(|p| self.pane_cwd(p)).unwrap_or_else(shell::home);
+        let req = Req { cid, caller, cwd, stdin: None, env: vec![], person: true };
+        match self.tmux_one(&req, cmd)? {
+            Reply::Out(s) => Ok(s),
+            Reply::Defer => Ok(String::new()),
+        }
+    }
+
     fn tmux_one(&mut self, req: &Req, cmd: &[String]) -> R {
         let name = cmd[0].as_str();
         if UNSUPPORTED.contains(&name) {
             return Err(format!("keeptty doesn't support `{name}` yet"));
         }
-        let Some(&(canon, _, bools, vals)) = lookup(name) else { return Err(format!("unknown command: {name}")) };
-        let a = Args::parse(&cmd[1..], bools, vals)?;
+        let Some(&(mut canon, _, bools, vals)) = lookup(name) else { return Err(format!("unknown command: {name}")) };
+        let mut a = Args::parse(&cmd[1..], bools, vals)?;
+        if canon == "next-layout" || canon == "previous-layout" {
+            a.flags.insert(if canon == "next-layout" { 'n' } else { 'p' });
+            canon = "select-layout";
+        }
         let cur = self.current(req.caller);
         let out = |s: String| Ok(Reply::Out(s));
         match canon {
+            "kill-server" if req.person => {
+                self.quit = true;
+                self.forget_on_quit = true;
+                out(String::new())
+            }
+            "source-file" | "bind-key" | "unbind-key" | "set-hook" if req.person => {
+                Err(format!("keeptty keeps your keys and settings in one file: {} C opens it", crate::config::prefix_name()))
+            }
+            "wait-for" if req.person && !a.has('S') => Err("wait-for is for scripts".into()),
+            "refresh-client" if req.person => {
+                if let Some(c) = self.clients.get_mut(&req.cid) {
+                    c.prev = None;
+                }
+                out(String::new())
+            }
+            "list-keys" => out(crate::binds::list(a.has('N'))),
             "kill-server" => Err("keeptty: the tmux shim won't stop the keeptty server; run `keeptty kill-server` yourself".into()),
             "start-server" | "source-file" | "bind-key" | "unbind-key" | "set-hook" | "refresh-client" => out(String::new()),
             "has-session" => self.resolve(a.val('t'), Want::Session, cur).map(|_| Reply::Out(String::new())),
@@ -881,7 +977,8 @@ impl Server {
                 }
                 let msg = a.val('F').map(String::from).unwrap_or_else(|| {
                     if a.pos.is_empty() {
-                        "[#{session_name}] #{window_index}:#{window_name}, current pane #{pane_index}".into()
+                        let now = crate::server::local_time(crate::persist::now_ms(), "%H:%M %d-%b-%y");
+                        format!("[#{{session_name}}] #{{window_index}}:#{{window_name}}, current pane #{{pane_index}} - ({now})")
                     } else {
                         a.pos.join(" ")
                     }
@@ -891,7 +988,7 @@ impl Server {
                     return out(format!("{text}\n"));
                 }
                 let sname = self.sessions[t.si].name.clone();
-                for c in self.clients.values_mut().filter(|c| c.attached && c.session == sname) {
+                for c in self.clients.values_mut().filter(|c| if req.person { c.id == req.cid } else { c.attached && c.session == sname }) {
                     c.flash(text.clone());
                 }
                 out(String::new())
@@ -1002,6 +1099,15 @@ impl Server {
                 if a.has('d') {
                     s.active = was;
                 }
+                if a.has('a') {
+                    let s = &mut self.sessions[si];
+                    let (last, at) = (s.windows.len() - 1, was + 1);
+                    let w = s.windows.remove(last);
+                    s.windows.insert(at, w);
+                    if s.active == last {
+                        s.active = at;
+                    }
+                }
                 self.dirty_state = true;
                 self.print_new(&a, id, "#{session_name}:#{window_index}.#{pane_index}")
             }
@@ -1029,6 +1135,10 @@ impl Server {
                 let mut env: Vec<(String, String)> = req.env.clone();
                 env.extend(a.all('e').iter().filter_map(|e| e.split_once('=').map(|(k, v)| (k.into(), v.into()))));
                 self.pending_env = env;
+                // A session made from a keyless pane (`claude --worktree --tmux`) is keyless too.
+                if let Some(from) = req.caller {
+                    self.inherit_keyless(from);
+                }
                 let id = self.new_session(&name, &cwd, cols, rows, self.pane_command(&a.pos)).map_err(|e| e.to_string())?;
                 let si = self.sessions.len() - 1;
                 if let Some(n) = a.val('n') {
@@ -1049,7 +1159,21 @@ impl Server {
                 let t = if canon == "switch-client" && (a.has('n') || a.has('p') || a.has('l')) {
                     let c = cur.ok_or("no current client")?;
                     let n = self.sessions.len();
-                    let si = if a.has('p') { (c.si + n - 1) % n } else { (c.si + 1) % n };
+                    if n < 2 {
+                        return Err("this is the only session".into());
+                    }
+                    let si = if a.has('l') {
+                        let me = self.clients.values().find(|cl| cl.id == req.cid && req.person).or_else(|| self.clients.values().find(|cl| cl.attached && cl.session == self.sessions[c.si].name));
+                        let now = self.sessions[c.si].id;
+                        let before = me.map(|cl| cl.recent.as_slice()).unwrap_or(&[]).iter().filter(|&&id| id != now);
+                        before.filter_map(|id| self.sessions.iter().position(|s| s.id == *id)).next().ok_or("no last session")?
+                    } else {
+                        // tmux goes through the sessions by name.
+                        let mut order: Vec<usize> = (0..n).collect();
+                        order.sort_by(|&x, &y| self.sessions[x].name.cmp(&self.sessions[y].name));
+                        let i = order.iter().position(|&x| x == c.si).unwrap_or(0);
+                        order[if a.has('p') { (i + n - 1) % n } else { (i + 1) % n }]
+                    };
                     self.ctx_session(si)
                 } else {
                     let t = self.resolve(a.val('t'), Want::Session, cur)?;
@@ -1060,6 +1184,14 @@ impl Server {
                     t
                 };
                 self.switch_clients(req, cur, t)?;
+                out(String::new())
+            }
+            "detach-client" if req.person => {
+                let others = a.has('a');
+                let ids: Vec<u32> = self.clients.values().filter(|c| c.attached && (c.id == req.cid) != others).map(|c| c.id).collect();
+                for id in ids {
+                    self.detach(id, "detached");
+                }
                 out(String::new())
             }
             "detach-client" => {
@@ -1115,32 +1247,57 @@ impl Server {
                     self.dirty_state = true;
                     return out(String::new());
                 }
-                if a.has('d') || a.has('e') || a.has('m') || a.has('M') {
+                if a.has('d') || a.has('e') {
+                    return out(String::new());
+                }
+                if a.has('m') || a.has('M') {
+                    // Marking the marked pane again takes the mark off.
+                    self.marked = (a.has('m') && self.marked != Some(t.pane)).then_some(t.pane);
                     return out(String::new());
                 }
                 let mut target = t.pane;
                 for (f, dx, dy) in [('L', -1, 0), ('R', 1, 0), ('U', 0, -1), ('D', 0, 1)] {
                     if a.has(f) {
                         let s = &self.sessions[t.si];
-                        let rects = Self::window_rects(&s.windows[t.wi], Rect { x: 0, y: 0, w: s.cols, h: s.rows });
-                        target = neighbor(&rects, t.pane, dx, dy).unwrap_or(t.pane);
+                        let w = &s.windows[t.wi];
+                        let area = Rect { x: 0, y: 0, w: s.cols, h: s.rows };
+                        let mut rects = vec![];
+                        w.layout.rects(area, &mut rects);
+                        target = neighbor(&rects, t.pane, dx, dy, area, &w.recent).unwrap_or(t.pane);
                     }
+                }
+                if a.has('l') {
+                    target = self.last_pane_of(t)?;
                 }
                 self.focus_pane(target);
                 out(String::new())
             }
-            "last-pane" => out(String::new()),
+            "last-pane" => {
+                let t = self.resolve(a.val('t'), Want::Window, cur)?;
+                self.focus_pane(self.last_pane_of(t)?);
+                out(String::new())
+            }
             "select-window" | "next-window" | "previous-window" | "last-window" => {
                 let mut t = self.resolve(a.val('t'), if canon == "select-window" { Want::Window } else { Want::Session }, cur)?;
-                let n = self.sessions[t.si].windows.len();
-                if canon == "next-window" || a.has('n') {
-                    t.wi = (self.sessions[t.si].active + 1) % n;
+                let s = &self.sessions[t.si];
+                let n = s.windows.len();
+                let step = if canon == "next-window" || a.has('n') {
+                    1
                 } else if canon == "previous-window" || a.has('p') {
-                    t.wi = (self.sessions[t.si].active + n - 1) % n;
+                    n - 1
+                } else {
+                    0
+                };
+                if step > 0 && a.has('a') {
+                    let alert = (1..n).map(|i| (s.active + i * step) % n).find(|&i| self.alert(&s.windows[i]));
+                    t.wi = alert.ok_or("no other window is waiting for you")?;
+                } else if step > 0 {
+                    t.wi = (s.active + step) % n;
                 } else if canon == "last-window" || a.has('l') {
-                    t.wi = self.sessions[t.si].active;
+                    t.wi = s.last_window().ok_or("no last window")?;
                 }
                 self.sessions[t.si].active = t.wi;
+                self.relayout(t.si);
                 self.mark_visible_seen();
                 out(String::new())
             }
@@ -1162,7 +1319,7 @@ impl Server {
                 };
                 let layout = if a.has('E') {
                     let mut l = w.layout.clone();
-                    l.spread();
+                    l.spread_around(area, t.pane);
                     Some(l)
                 } else {
                     let m = if name.contains("vertical") { main("main-pane-width", area.w) } else { main("main-pane-height", area.h) };
@@ -1173,7 +1330,7 @@ impl Server {
                     let w = &mut self.sessions[t.si].windows[t.wi];
                     w.layout = l;
                     w.zoomed = false;
-                    if names.contains(&name.as_str()) {
+                    if !a.has('E') && names.contains(&name.as_str()) {
                         w.opts.insert("@keeptty-layout".into(), name);
                     }
                     self.relayout(t.si);
@@ -1187,14 +1344,13 @@ impl Server {
                 let area = Rect { x: 0, y: 0, w: cols, h: rows };
                 let w = &mut self.sessions[t.si].windows[t.wi];
                 if a.has('Z') {
-                    w.zoomed = !(w.zoomed && w.active == t.pane);
+                    w.zoomed = !(w.zoomed && w.active == t.pane) && w.layout.leaves().len() > 1;
                     w.active = t.pane;
                     self.relayout(t.si);
+                    self.dirty_state = true;
                     return out(String::new());
                 }
-                let mut rects = vec![];
-                w.layout.rects(area, &mut rects);
-                let r = rects.iter().find(|r| r.0 == t.pane).map(|r| r.1).unwrap_or(area);
+                w.zoomed = false;
                 if let Some(x) = a.val('x').and_then(|x| size_of(x, cols)) {
                     w.layout.resize(area, t.pane, Dir::H, x);
                 }
@@ -1204,8 +1360,7 @@ impl Server {
                 let n: i32 = a.pos.first().and_then(|n| n.parse().ok()).unwrap_or(1);
                 for (f, dir, sign) in [('L', Dir::H, -1), ('R', Dir::H, 1), ('U', Dir::V, -1), ('D', Dir::V, 1)] {
                     if a.has(f) {
-                        let size = if dir == Dir::H { r.w } else { r.h } as i32 + sign * n;
-                        w.layout.resize(area, t.pane, dir, size.max(1) as u16);
+                        w.layout.resize_by(area, t.pane, dir, sign * n);
                     }
                 }
                 self.relayout(t.si);
@@ -1253,6 +1408,16 @@ impl Server {
                     Some(t) => self.resolve(Some(t), Want::Session, cur)?.si,
                     None => src.si,
                 };
+                if self.sessions[src.si].windows[src.wi].layout.leaves().len() == 1 {
+                    // Already a window of its own: at most it moves to another session.
+                    if let Some(n) = a.val('n') {
+                        self.sessions[src.si].windows[src.wi].name = Some(n.to_string());
+                    }
+                    if dst_si != src.si {
+                        self.move_window(src, dst_si, None, !a.has('d'));
+                    }
+                    return self.print_new(&a, src.pane, "#{session_name}:#{window_index}.#{pane_index}");
+                }
                 let dst_name = self.sessions[dst_si].name.clone();
                 self.unlink_pane(src.pane);
                 let si = self.sessions.iter().position(|s| s.name == dst_name).ok_or("the target session closed")?;
@@ -1269,8 +1434,83 @@ impl Server {
                 self.dirty_state = true;
                 self.print_new(&a, src.pane, "#{session_name}:#{window_index}.#{pane_index}")
             }
+            "rotate-window" => {
+                let t = self.resolve(a.val('t'), Want::Window, cur)?;
+                let w = &mut self.sessions[t.si].windows[t.wi];
+                let mut ids = w.layout.leaves();
+                let at = ids.iter().position(|&x| x == w.active).unwrap_or(0);
+                if a.has('D') {
+                    ids.rotate_right(1);
+                } else {
+                    ids.rotate_left(1);
+                }
+                w.layout.set_leaves(&mut ids.iter().copied());
+                w.zoomed &= a.has('Z');
+                self.focus_pane_in(t.si, t.wi, ids[at]);
+                self.dirty_state = true;
+                out(String::new())
+            }
+            "move-window" => {
+                if a.has('r') {
+                    return out(String::new()); // keeptty's window numbers never have gaps
+                }
+                let src = self.resolve(a.val('s'), Want::Window, cur)?;
+                let (si, at) = self.window_slot(a.val('t'), cur.or(Some(src)).unwrap())?;
+                let at = at.map(|i| i + usize::from(a.has('a')));
+                self.move_window(src, si, at, !a.has('d'));
+                out(String::new())
+            }
+            "swap-window" => {
+                let src = self.source(a.val('s'), Want::Window, cur)?;
+                let dst = self.resolve(a.val('t'), Want::Window, cur)?;
+                if src.si == dst.si {
+                    self.sessions[src.si].windows.swap(src.wi, dst.wi);
+                } else {
+                    let (lo, hi) = if src.si < dst.si { (src, dst) } else { (dst, src) };
+                    let (left, right) = self.sessions.split_at_mut(hi.si);
+                    std::mem::swap(&mut left[lo.si].windows[lo.wi], &mut right[0].windows[hi.wi]);
+                }
+                // Like tmux: you keep looking at the same number, unless `-d` says to follow.
+                if a.has('d') {
+                    self.sessions[dst.si].active = dst.wi;
+                    if src.si != dst.si {
+                        self.sessions[src.si].active = src.wi;
+                    }
+                }
+                self.relayout(src.si);
+                self.relayout(dst.si);
+                self.dirty_state = true;
+                out(String::new())
+            }
+            "respawn-pane" | "respawn-window" => {
+                let t = self.resolve(a.val('t'), Want::Pane, cur)?;
+                if !a.has('k') && self.panes.get(&t.pane).is_some_and(|p| p.fg.is_some()) {
+                    return Err(format!("%{} still runs something; -k stops it", t.pane));
+                }
+                if canon == "respawn-window" {
+                    let others = self.sessions[t.si].windows[t.wi].layout.leaves();
+                    for id in others.into_iter().filter(|&x| x != t.pane) {
+                        self.close_pane(id);
+                    }
+                }
+                self.respawn(t.pane)?;
+                if let Some(p) = self.panes.get_mut(&t.pane) {
+                    if let Some(dir) = a.val('c') {
+                        p.pending_input = Some(format!("cd {}", shell_quote(dir)));
+                    }
+                }
+                if let Some(cmd) = self.pane_command(&a.pos) {
+                    if let Some(p) = self.panes.get_mut(&t.pane) {
+                        p.pending_input = Some(match p.pending_input.take() {
+                            Some(cd) => format!("{cd} && {cmd}"),
+                            None => cmd,
+                        });
+                    }
+                }
+                out(String::new())
+            }
             "join-pane" | "move-pane" => {
-                let src = self.resolve(a.val('s'), Want::Pane, cur)?;
+                let src = self.source(a.val('s'), Want::Pane, cur)?;
                 let dst = self.resolve(a.val('t'), Want::Pane, cur)?;
                 if src.pane == dst.pane {
                     return Err("source and target panes must be different".into());
@@ -1313,21 +1553,27 @@ impl Server {
                     let j = if a.has('U') { (i + leaves.len() - 1) % leaves.len() } else { (i + 1) % leaves.len() };
                     Ctx { pane: leaves[j], ..dst }
                 } else {
-                    self.resolve(a.val('s'), Want::Pane, cur)?
+                    self.source(a.val('s'), Want::Pane, cur)?
                 };
                 if src.pane == dst.pane {
                     return out(String::new());
                 }
-                for (si, wi) in [(src.si, src.wi), (dst.si, dst.wi)] {
-                    let w = &mut self.sessions[si].windows[wi];
+                let same = (src.si, src.wi) == (dst.si, dst.wi);
+                // Within a window the target pane is active afterwards, wherever it now is.
+                // Between windows each one shows the pane it got; with `-d`, only a window
+                // that lost its active pane does.
+                for (t, got) in [(src, dst.pane), (dst, src.pane)] {
+                    let w = &mut self.sessions[t.si].windows[t.wi];
                     w.layout.swap_ids(src.pane, dst.pane);
-                    if w.active == src.pane {
-                        w.active = dst.pane;
-                    } else if w.active == dst.pane {
-                        w.active = src.pane;
-                    }
-                    if src.si == dst.si && src.wi == dst.wi {
+                    w.zoomed &= a.has('Z');
+                    if same {
+                        if !a.has('d') {
+                            w.active = dst.pane;
+                        }
                         break;
+                    }
+                    if !a.has('d') || w.active == t.pane {
+                        w.active = got;
                     }
                 }
                 self.relayout(src.si);
@@ -1337,14 +1583,16 @@ impl Server {
             }
             "rename-window" => {
                 let t = self.resolve(a.val('t'), Want::Window, cur)?;
-                self.sessions[t.si].windows[t.wi].name = a.pos.first().cloned();
+                // An empty name goes back to the automatic one.
+                let name = a.pos.first().map(|n| self.expand(n, t)).filter(|n| !n.is_empty());
+                self.sessions[t.si].windows[t.wi].name = name;
                 self.dirty_state = true;
                 out(String::new())
             }
             "rename-session" => {
                 let t = self.resolve(a.val('t'), Want::Session, cur)?;
-                let new = a.pos.first().cloned().ok_or("rename-session needs a name")?;
-                if self.sessions.iter().any(|s| s.name == new) {
+                let new = a.pos.first().map(|n| self.expand(n, t).replace([':', '.'], "_")).filter(|n| !n.is_empty()).ok_or("rename-session needs a name")?;
+                if self.sessions.iter().enumerate().any(|(i, s)| s.name == new && i != t.si) {
                     return Err(format!("duplicate session: {new}"));
                 }
                 let old = std::mem::replace(&mut self.sessions[t.si].name, new.clone());
@@ -1354,7 +1602,7 @@ impl Server {
                 self.dirty_state = true;
                 out(String::new())
             }
-            "set-option" | "set-window-option" => self.set_option(&a, canon == "set-window-option", cur),
+            "set-option" | "set-window-option" => self.set_option(&a, canon == "set-window-option", cur, req.person),
             "show-options" | "show-window-options" => self.show_options(&a, canon == "show-window-options", cur),
             "set-environment" => {
                 let k = a.pos.first().cloned().ok_or("set-environment needs a name")?;
@@ -1404,6 +1652,10 @@ impl Server {
                 let t = self.resolve(a.val('t'), Want::Pane, cur)?;
                 if let Some(p) = self.panes.get_mut(&t.pane) {
                     p.scroll_mode = !a.has('q');
+                    if a.has('u') {
+                        let page = p.rows as i32 - 2;
+                        p.scroll(page);
+                    }
                 }
                 out(String::new())
             }
@@ -1444,6 +1696,7 @@ impl Server {
             "show-buffer" | "save-buffer" | "delete-buffer" | "paste-buffer" => {
                 let i = match a.val('b') {
                     Some(n) => self.buffers.iter().position(|b| b.0 == n).ok_or_else(|| format!("no buffer {n}"))?,
+                    None if self.buffers.is_empty() && req.person => return Err("nothing to paste: no text was copied yet".into()),
                     None if self.buffers.is_empty() => return Err("no buffers".into()),
                     None => 0,
                 };
@@ -1473,7 +1726,8 @@ impl Server {
                     _ => {
                         let t = self.resolve(a.val('t'), Want::Pane, cur)?;
                         let text = if a.has('r') { data.clone() } else { data.replace('\n', "\r") };
-                        let p = self.panes.get(&t.pane).ok_or("pane is gone")?;
+                        let p = self.panes.get_mut(&t.pane).ok_or("pane is gone")?;
+                        p.undo.typed |= req.person;
                         if a.has('p') && p.term.mode().contains(TermMode::BRACKETED_PASTE) {
                             p.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
                         } else {
@@ -1532,12 +1786,74 @@ impl Server {
         }
     }
 
+    /// The pane that was active before this one; of two panes, the other one.
+    fn last_pane_of(&self, t: Ctx) -> Result<u32, String> {
+        let w = &self.sessions[t.si].windows[t.wi];
+        let leaves = w.layout.leaves();
+        let other = || leaves.iter().copied().find(|&x| x != w.active).filter(|_| leaves.len() == 2);
+        w.last_pane().or_else(other).ok_or_else(|| "no last pane".into())
+    }
+
+    /// Makes a pane active in its window without showing that window.
+    fn focus_pane_in(&mut self, si: usize, wi: usize, id: u32) {
+        let was = self.sessions[si].active;
+        if was == wi {
+            self.focus_pane(id);
+        } else {
+            self.sessions[si].windows[wi].active = id;
+            self.relayout(si);
+        }
+    }
+
+    /// Where `move-window -t` points: a session, and a place in it (`None`: the end).
+    fn window_slot(&self, t: Option<&str>, cur: Ctx) -> Result<(usize, Option<usize>), String> {
+        let t = t.unwrap_or("").trim();
+        let (sess, at) = match t.split_once(':') {
+            Some((s, w)) => (s, w),
+            None if t.is_empty() || t.starts_with(['+', '-']) || t.parse::<usize>().is_ok() => ("", t),
+            None => (t, ""),
+        };
+        let si = if sess.is_empty() { cur.si } else { self.find_session(sess).ok_or_else(|| format!("can't find session: {sess}"))? };
+        let at = match at.parse::<usize>() {
+            _ if at.is_empty() => None,
+            Ok(n) if !at.starts_with('+') => Some(n),
+            _ => Some(self.find_window(si, at).ok_or_else(|| format!("can't find window: {at}"))?),
+        };
+        Ok((si, at))
+    }
+
+    /// Moves a window to place `at` (or the end) of session `si`.
+    fn move_window(&mut self, src: Ctx, si: usize, at: Option<usize>, show: bool) {
+        let dst = self.sessions[si].name.clone();
+        let w = self.take_window(src.si, src.wi);
+        let id = w.id;
+        let s = &mut self.sessions[si];
+        let front = s.windows.get(s.active).map(|w| w.id);
+        let at = at.unwrap_or(usize::MAX).min(s.windows.len());
+        s.windows.insert(at, w);
+        let front = if show || front.is_none() { Some(id) } else { front };
+        s.active = s.windows.iter().position(|w| Some(w.id) == front).unwrap_or(0);
+        self.close_if_empty(src.si, Some(dst.clone()));
+        if let Some(si) = self.sessions.iter().position(|s| s.name == dst) {
+            self.relayout(si);
+        }
+        self.mark_visible_seen();
+        self.dirty_state = true;
+        self.dirty_render = true;
+    }
+
     fn print_new(&self, a: &Args, pane: u32, default: &str) -> R {
         if !a.has('P') {
             return Ok(Reply::Out(String::new()));
         }
         let (si, wi) = self.find_pane(pane).ok_or("pane is gone")?;
         Ok(Reply::Out(format!("{}\n", self.expand(a.val('F').unwrap_or(default), Ctx { si, wi, pane }))))
+    }
+
+    /// Text you copied: on the clipboard, and what `Ctrl-b ]` pastes.
+    pub fn copied(&mut self, text: &str) {
+        copy_to_clipboard(&self.clients, text);
+        self.add_buffer(None, text.to_string());
     }
 
     fn add_buffer(&mut self, name: Option<&str>, data: String) {
@@ -1558,6 +1874,8 @@ impl Server {
     /// `share` is the new pane's part of the space, `focus` makes it active.
     #[allow(clippy::too_many_arguments)]
     fn split_pane(&mut self, t: Ctx, dir: Dir, before: bool, full: bool, share: f32, cwd: String, cmd: Option<String>, focus: bool) -> anyhow::Result<u32> {
+        // Claude's agent-team teammates come this way: a keyless pane's are keyless too.
+        self.inherit_keyless(t.pane);
         let id = self.next_pane;
         self.next_pane += 1;
         let (cols, rows) = (self.sessions[t.si].cols, self.sessions[t.si].rows);
@@ -1593,7 +1911,9 @@ impl Server {
     /// Moves the clients watching the caller's session to `t` (tmux switch-client).
     fn switch_clients(&mut self, req: &Req, cur: Option<Ctx>, t: Ctx) -> Result<(), String> {
         let from = cur.and_then(|c| req.caller.map(|_| self.sessions[c.si].name.clone()));
-        let attached: Vec<(u32, String)> = self.clients.values().filter(|c| c.attached).map(|c| (c.id, c.session.clone())).collect();
+        // A person moves only the window they are typing in.
+        let attached: Vec<(u32, String)> =
+            self.clients.values().filter(|c| c.attached && (!req.person || c.id == req.cid)).map(|c| (c.id, c.session.clone())).collect();
         let mut ids: Vec<u32> = attached.iter().filter(|c| Some(&c.1) == from.as_ref()).map(|c| c.0).collect();
         if ids.is_empty() && attached.len() == 1 {
             ids.push(attached[0].0);
@@ -1617,8 +1937,17 @@ impl Server {
         Ok(())
     }
 
-    fn set_option(&mut self, a: &Args, window: bool, cur: Option<Ctx>) -> R {
+    /// A tmux option that is a number of milliseconds.
+    pub fn option_ms(&self, name: &str) -> std::time::Duration {
+        let v = self.opts.get(name).cloned().or_else(|| default_option(name)).and_then(|v| v.parse().ok());
+        std::time::Duration::from_millis(v.unwrap_or(500))
+    }
+
+    fn set_option(&mut self, a: &Args, window: bool, cur: Option<Ctx>, person: bool) -> R {
         let name = a.pos.first().cloned().ok_or("set-option needs an option name")?;
+        if person && !name.starts_with('@') && !OPTIONS.contains(&name.as_str()) {
+            return Err(format!("keeptty has no `{name}` option here ({} C opens its settings)", crate::config::prefix_name()));
+        }
         let mut value = a.pos.get(1).cloned();
         let t = self.resolve(a.val('t'), if a.has('p') { Want::Pane } else { Want::Window }, cur).ok();
         if a.has('F') {

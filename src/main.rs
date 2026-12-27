@@ -5,6 +5,8 @@
 //! keeptty knows what each agent is doing and brings each Claude conversation back exactly.
 
 mod agent;
+mod binds;
+mod choose;
 mod client;
 mod config;
 mod crypt;
@@ -52,7 +54,7 @@ const HELP: &str = "keeptty: a better tmux for coding agents
   keeptty select -t %pane | kill-pane -t %pane
   keeptty up [-d]              start this project's layout from its keeptty.toml (windows, panes,
                             commands, agents in git worktrees)
-  keeptty config [init|reload] your settings (~/.config/keeptty/config.toml)
+  keeptty config [edit|reload] your settings (~/.config/keeptty/config.toml)
   keeptty share -t %pane [--write] | unshare -t %pane
                             let agents read (or type into) a pane through keeptty's MCP
                             server (claude mcp add keeptty -- keeptty mcp; keeptty mcp help)
@@ -83,14 +85,18 @@ Keyless (agents only ever see stand-in keys; keeptty keyless help):
                             only on the way to its own host. Other hosts: allow list.
   keeptty keyless log          every key use and blocked host
 
-Keys (after Ctrl-b, like tmux):
-  % or |  split side by side     \" or -  split stacked     o / arrows  move between panes
-  z  zoom pane     x  close pane     c  new window     n p 0-9  windows     s  next session
-  [  scroll mode (wheel works too)   Space  jump to the agent waiting longest
-  y  copy Claude's last answer as clean text     r  run the restored command again
-  /  search all history and conversations      t  time travel: scrub back through this pane
+Keys: tmux's, after Ctrl-b. The ones you'll use most (Ctrl-b ? lists them all):
+  w  list every window, with what its agent is doing     s  sessions     c  new window
+  % \"  split     arrows o  move between panes     z  zoom     x  close     [  scroll
+  n p l 0-9  next, previous, last, numbered window     , $  rename     :  type a command
+  d  detach     Ctrl-z  back to the shell (fg returns)
+
+keeptty's own:
+  Space  go to the agent that has waited longest     y  copy Claude's last answer
   u  undo: see what each agent turn changed, and put it back
-  S  share this pane with agents (MCP)     d  detach     ?  help
+  t  time travel: scrub back through this pane     /  search all history
+  r  run the restored command again     S  share this pane with agents (MCP)
+  (tmux_keys = true in your settings gives Space / t r - tmux's meaning; then use g F T R)
 
 Mouse: wheel scrolls history, click focuses a pane, drag a border to resize,
 drag over text to copy it (soft-wrapped lines are joined). Hold Shift to give the

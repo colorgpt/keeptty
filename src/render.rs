@@ -192,6 +192,23 @@ impl Screen {
         }
         x
     }
+    /// An empty box with a rounded border.
+    pub fn frame(&mut self, r: crate::layout::Rect, fg: C) {
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                let ch = match (x == r.x, x + 1 == r.x + r.w, y == r.y, y + 1 == r.y + r.h) {
+                    (true, _, true, _) => '╭',
+                    (_, true, true, _) => '╮',
+                    (true, _, _, true) => '╰',
+                    (_, true, _, true) => '╯',
+                    (_, _, true, _) | (_, _, _, true) => '─',
+                    (true, _, _, _) | (_, true, _, _) => '│',
+                    _ => ' ',
+                };
+                self.set(x, y, RC::styled(ch, fg, C::D, 0));
+            }
+        }
+    }
     pub fn fill(&mut self, y: u16, fg: C, bg: C) {
         for x in 0..self.w {
             self.set(x, y, RC::styled(' ', fg, bg, 0));
@@ -224,9 +241,14 @@ impl Sel {
 /// Copies a pane's visible cells into the screen. `dfg` replaces the default text color
 /// (tmux's per-pane style).
 pub fn blit<T: alacritty_terminal::event::EventListener>(scr: &mut Screen, term: &Term<T>, r: Rect, sel: Option<&Sel>, dfg: Option<C>) {
+    blit_from(scr, term, r, 0, sel, dfg);
+}
+
+/// Copies a pane's screen from its row `from` on.
+pub fn blit_from<T: alacritty_terminal::event::EventListener>(scr: &mut Screen, term: &Term<T>, r: Rect, from: usize, sel: Option<&Sel>, dfg: Option<C>) {
     let grid = term.grid();
-    let off = grid.display_offset() as i32;
-    let rows = (r.h as usize).min(grid.screen_lines());
+    let off = grid.display_offset() as i32 - from as i32;
+    let rows = (r.h as usize).min(grid.screen_lines().saturating_sub(from));
     let cols = (r.w as usize).min(grid.columns());
     for y in 0..rows {
         let line = Line(y as i32 - off);

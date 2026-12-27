@@ -56,6 +56,10 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: End-to-end, core
         run: node e2e/e2e.mjs
+      - name: End-to-end, keys
+        run: node e2e/keys.mjs
+      - name: Keys compared with the recorded tmux 3.4
+        run: node e2e/tmux-keys.mjs
       - name: End-to-end, history
         run: node e2e/history.mjs
       - name: End-to-end, undo

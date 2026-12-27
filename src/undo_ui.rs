@@ -669,20 +669,7 @@ impl Server {
         if w < 24 || h < 6 {
             return;
         }
-        for y in 0..h {
-            for x in 0..w {
-                let ch = match (x == 0, x == w - 1, y == 0, y == h - 1) {
-                    (true, _, true, _) => '╭',
-                    (_, true, true, _) => '╮',
-                    (true, _, _, true) => '╰',
-                    (_, true, _, true) => '╯',
-                    (_, _, true, _) | (_, _, _, true) => '─',
-                    (true, _, _, _) | (_, true, _, _) => '│',
-                    _ => ' ',
-                };
-                scr.set(x, y, RC::styled(ch, C::I(6), C::D, 0));
-            }
-        }
+        scr.frame(crate::layout::Rect { x: 0, y: 0, w, h }, C::I(6));
         let inner = w as usize - 4;
         let rows = h as usize - 2;
         let bar = |scr: &mut Screen, y: u16, on: bool| {

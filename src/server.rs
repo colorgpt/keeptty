@@ -60,11 +60,28 @@ pub enum PromptKind {
     Search,
     /// `/` (older) or `?` (newer) inside scroll mode or time travel.
     Find(bool),
+    /// `Ctrl-b :`: a command.
+    Command,
+    /// `Ctrl-b ,` and `$`: a new name for this window or session.
+    RenameWindow(u32),
+    RenameSession(u32),
+    /// `Ctrl-b '`: the window to go to, by number or name.
+    GoWindow,
+    /// `Ctrl-b .`: where this window should go.
+    MoveWindow(u32),
+    /// `Ctrl-b f`: text to find in window names, titles and screens.
+    FindWindow,
+    /// `Ctrl-b /` with tmux's keys: the next key is explained.
+    Key,
 }
 
 pub struct Prompt {
     pub kind: PromptKind,
     pub text: String,
+    /// Where typing goes, in characters.
+    pub cur: usize,
+    /// How far back in the earlier commands `Up` has gone.
+    pub back: usize,
 }
 
 pub enum Item {
@@ -89,11 +106,20 @@ pub struct Window {
     pub zoomed: bool,
     /// Window options set through the tmux shim (`pane-border-status`, ...).
     pub opts: HashMap<String, String>,
+    /// Its panes, the one used last first (see `note_focus`).
+    pub recent: Vec<u32>,
+    /// A bell rang here while nobody was looking.
+    pub bell: bool,
 }
 
 impl Window {
     pub fn new(id: u32, pane: u32) -> Window {
-        Window { id, name: None, layout: Node::Leaf { pane }, active: pane, zoomed: false, opts: HashMap::new() }
+        Window { id, name: None, layout: Node::Leaf { pane }, active: pane, zoomed: false, opts: HashMap::new(), recent: vec![], bell: false }
+    }
+
+    /// The pane that was active before this one.
+    pub fn last_pane(&self) -> Option<u32> {
+        self.recent.iter().copied().find(|&id| id != self.active && self.layout.contains(id))
     }
 
     /// Does this window draw a title line above (or below) each pane, like tmux's
@@ -115,10 +141,22 @@ pub struct Session {
     pub cols: u16,
     pub rows: u16,
     pub last_used: Instant,
+    /// Its windows' ids, the one used last first (see `note_focus`).
+    pub recent: Vec<u32>,
 }
 
-pub enum Confirm {
-    KillPane(u32),
+impl Session {
+    /// The window that was active before this one.
+    pub fn last_window(&self) -> Option<usize> {
+        let now = self.windows[self.active].id;
+        self.recent.iter().filter(|&&id| id != now).find_map(|id| self.windows.iter().position(|w| w.id == *id))
+    }
+}
+
+/// A yes-or-no question in the status bar, and the command a `y` runs.
+pub struct Confirm {
+    pub ask: String,
+    pub cmd: Vec<String>,
 }
 
 /// Terminal modes keeptty has passed through to the client's real terminal.
@@ -155,6 +193,21 @@ pub struct Client {
     pub undo: Option<crate::undo_ui::UndoBox>,
     /// `keeptty attach -p %3`: this client gets that pane's raw output (M6 passthrough).
     pub passthrough: Option<u32>,
+    /// A list, a menu or a text over the window (see choose.rs).
+    pub over: Option<crate::choose::Over>,
+    /// When a key that repeats ran: for half a second it works again without the prefix.
+    pub repeat: Option<Instant>,
+    /// The sessions shown in this window, the last one first (see `note_focus`).
+    pub recent: Vec<u32>,
+    /// What the status bar said, for `Ctrl-b ~`.
+    pub log: Vec<(u64, String)>,
+    /// The paste that is arriving goes to a prompt or a list, not to the pane.
+    pub own_paste: bool,
+    /// `Ctrl-b C-z`: this window's keeptty is stopped in its shell (`fg` brings it back).
+    pub suspended: bool,
+    pub can_suspend: bool,
+    /// The terminal this window runs in ("ttys003").
+    pub tty: String,
 }
 
 impl Client {
@@ -180,6 +233,14 @@ impl Client {
             results: None,
             undo: None,
             passthrough: None,
+            over: None,
+            repeat: None,
+            recent: Vec::new(),
+            log: Vec::new(),
+            own_paste: false,
+            suspended: false,
+            can_suspend: false,
+            tty: String::new(),
         }
     }
 
@@ -192,7 +253,17 @@ impl Client {
     }
 
     pub fn flash(&mut self, s: impl Into<String>) {
-        self.flash = Some((s.into(), Instant::now()));
+        let s = s.into();
+        if self.log.len() >= 200 {
+            self.log.remove(0);
+        }
+        self.log.push((persist::now_ms(), s.clone()));
+        self.flash = Some((s, Instant::now()));
+    }
+
+    /// Something of keeptty's own is open in this window and takes what is typed.
+    pub fn busy(&self) -> bool {
+        self.prompt.is_some() || self.confirm.is_some() || self.prefix || self.over.is_some() || self.results.is_some() || self.undo.is_some()
     }
 }
 
@@ -245,6 +316,10 @@ pub struct Server {
     /// Undo: a thread per project, and tool hooks waiting for a copy (client, pane, since).
     pub undo_lanes: crate::undo_ui::Lanes,
     pub undo_held: Vec<(u32, u32, Instant)>,
+    /// The marked pane (`Ctrl-b m`): what `join-pane` and `swap-pane` take by default.
+    pub marked: Option<u32>,
+    /// Commands typed at `Ctrl-b :`, the newest last.
+    pub typed_cmds: Vec<String>,
 }
 
 pub fn run() -> anyhow::Result<i32> {
@@ -336,10 +411,18 @@ pub fn pane_ref(s: &str) -> Option<u32> {
 }
 
 fn hms(ms: u64) -> String {
+    local_time(ms, "%H:%M:%S")
+}
+
+/// A moment in local time, in `strftime` words.
+pub fn local_time(ms: u64, fmt: &str) -> String {
     let t = (ms / 1000) as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&t, &mut tm) };
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    let fmt = std::ffi::CString::new(fmt).unwrap_or_default();
+    let mut buf = [0u8; 128];
+    let n = unsafe { libc::strftime(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), fmt.as_ptr(), &tm) };
+    String::from_utf8_lossy(&buf[..n]).to_string()
 }
 
 pub fn tilde(path: &str) -> String {
@@ -458,6 +541,8 @@ impl Server {
             handoff_relay: None,
             undo_lanes: Default::default(),
             undo_held: Vec::new(),
+            marked: None,
+            typed_cmds: Vec::new(),
         }
     }
 
@@ -490,8 +575,16 @@ impl Server {
     }
 
     pub fn handle(&mut self, m: Msg) {
+        if let Msg::Output(id, gen, data) = m {
+            return self.on_output(id, gen, &data);
+        }
+        self.handle_event(m);
+        self.note_focus();
+    }
+
+    fn handle_event(&mut self, m: Msg) {
         match m {
-            Msg::Output(id, gen, data) => self.on_output(id, gen, &data),
+            Msg::Output(..) => {}
             Msg::Keyless(e) => self.on_keyless(e),
             Msg::Undo(d) => self.on_undo(d),
             Msg::Exited(id, gen, code) => {
@@ -610,6 +703,15 @@ impl Server {
                         self.dirty_render = true;
                     }
                     "detach" => self.detach(cid, "detached"),
+                    // Back from `Ctrl-b C-z`: the terminal was put back, so draw everything.
+                    "resume" => {
+                        if let Some(c) = self.clients.get_mut(&cid) {
+                            c.suspended = false;
+                            c.prev = None;
+                            c.sent = Sent::default();
+                        }
+                        self.dirty_render = true;
+                    }
                     _ => {}
                 }
             }
@@ -668,6 +770,8 @@ impl Server {
             c.rows = rows;
             c.session = name.clone();
             c.prev = None;
+            c.can_suspend = v["suspend"] == true;
+            c.tty = v["tty"].as_str().unwrap_or("").to_string();
         }
         self.size_session(&name, cols, rows - 1);
         if let Some(s) = self.sessions.iter_mut().find(|s| s.name == name) {
@@ -729,6 +833,7 @@ impl Server {
             cols,
             rows,
             last_used: Instant::now(),
+            recent: vec![],
         });
         Ok(pid)
     }
@@ -812,49 +917,132 @@ impl Server {
         self.unlink_pane(id);
     }
 
+    /// Remembers which pane, window and session were used last, for `Ctrl-b ;`, `l` and `L`,
+    /// and for where to go when one closes. Called after everything that may have moved.
+    pub fn note_focus(&mut self) {
+        fn front(v: &mut Vec<u32>, id: u32) -> bool {
+            let moved = v.first() != Some(&id);
+            if moved {
+                v.retain(|&x| x != id);
+                v.insert(0, id);
+            }
+            moved
+        }
+        for s in self.sessions.iter_mut() {
+            for w in s.windows.iter_mut() {
+                front(&mut w.recent, w.active);
+            }
+            if let Some(w) = s.windows.get(s.active) {
+                front(&mut s.recent, w.id);
+            }
+        }
+        for c in self.clients.values_mut().filter(|c| c.attached && c.passthrough.is_none()) {
+            if let Some(s) = self.sessions.iter_mut().find(|s| s.name == c.session) {
+                if front(&mut c.recent, s.id) {
+                    s.last_used = Instant::now();
+                }
+            }
+        }
+    }
+
     /// Takes a pane out of its window without stopping it (tmux break-pane / join-pane
-    /// move it elsewhere next). An emptied window closes; an emptied session closes and its
-    /// clients move to the most recently used session.
+    /// move it elsewhere next). The pane used before it becomes active; an emptied window
+    /// closes; an emptied session closes and its clients move to the most recently used one.
     pub fn unlink_pane(&mut self, id: u32) {
+        self.note_focus();
         if let Some((si, wi)) = self.find_pane(id) {
             let w = &mut self.sessions[si].windows[wi];
+            let before = w.layout.leaves();
             let layout = std::mem::replace(&mut w.layout, Node::Leaf { pane: 0 });
             match layout.remove(id) {
                 Some(n) => {
                     w.layout = n;
                     if w.active == id {
-                        w.active = w.layout.leaves()[0];
+                        let i = before.iter().position(|&x| x == id).unwrap_or(0);
+                        w.active = w.last_pane().unwrap_or(before[if i > 0 { i - 1 } else { 1 }]);
                     }
                     w.zoomed = false;
                     self.relayout(si);
                 }
                 None => {
-                    let s = &mut self.sessions[si];
-                    s.windows.remove(wi);
-                    if s.active >= s.windows.len() && s.active > 0 {
-                        s.active -= 1;
-                    }
-                    if s.windows.is_empty() {
-                        let name = self.sessions.remove(si).name;
-                        let next = self.sessions.iter().max_by_key(|s| s.last_used).map(|s| s.name.clone());
-                        let ids: Vec<u32> =
-                            self.clients.values().filter(|c| c.attached && c.session == name).map(|c| c.id).collect();
-                        for cid in ids {
-                            match &next {
-                                Some(n) => {
-                                    let c = self.clients.get_mut(&cid).unwrap();
-                                    c.session = n.clone();
-                                    c.prev = None;
-                                }
-                                None => self.detach(cid, "exited"),
-                            }
-                        }
-                    }
+                    self.take_window(si, wi);
+                    self.close_if_empty(si, None);
                 }
             }
         }
         self.dirty_state = true;
         self.dirty_render = true;
+    }
+
+    /// Takes window `wi` out of session `si`. If it was the active one, the window used
+    /// before it is active next, else the one to its left.
+    pub fn take_window(&mut self, si: usize, wi: usize) -> Window {
+        self.note_focus();
+        let s = &mut self.sessions[si];
+        let next = if wi != s.active { s.active } else { s.last_window().unwrap_or(if wi > 0 { wi - 1 } else { 1 }) };
+        s.active = if next > wi { next - 1 } else { next };
+        s.windows.remove(wi)
+    }
+
+    /// Closes session `si` if it has no windows left. Its clients go to `next`, or to the
+    /// most recently used session.
+    pub fn close_if_empty(&mut self, si: usize, next: Option<String>) {
+        if !self.sessions[si].windows.is_empty() {
+            return;
+        }
+        let name = self.sessions.remove(si).name;
+        let next = next.or_else(|| self.sessions.iter().max_by_key(|s| s.last_used).map(|s| s.name.clone()));
+        let ids: Vec<u32> = self.clients.values().filter(|c| c.attached && c.session == name).map(|c| c.id).collect();
+        for cid in ids {
+            match &next {
+                Some(n) => {
+                    let c = self.clients.get_mut(&cid).unwrap();
+                    c.session = n.clone();
+                    c.prev = None;
+                    let (cols, rows) = (c.cols, c.rows);
+                    self.size_session(n, cols, rows - 1);
+                }
+                None => self.detach(cid, "exited"),
+            }
+        }
+    }
+
+    /// Stops what runs in a pane and starts a new shell in it, in the same folder.
+    pub fn respawn(&mut self, id: u32) -> Result<(), String> {
+        let cwd = self.pane_cwd(id);
+        if self.panes.get(&id).is_some_and(|p| p.undo.open) {
+            self.undo_end(id);
+        }
+        let old = self.panes.get(&id).ok_or("pane is gone")?.keyless.clone();
+        self.keyless_forget(&old);
+        let mut env = vec![];
+        let mut rule = old;
+        if let Some(r) = rule.as_mut() {
+            env = self.keyless_env(id, r);
+            if env.is_empty() {
+                return Err("keyless: the relay didn't start (see keepttyd.log)".into());
+            }
+        }
+        self.next_gen += 1;
+        let gen = self.next_gen;
+        let p = self.panes.get_mut(&id).ok_or("pane is gone")?;
+        p.hangup();
+        p.keyless = rule;
+        p.extra_env.extend(env);
+        p.cwd = cwd;
+        p.fg = None;
+        p.agent = None;
+        p.resume = None;
+        p.restored = None;
+        p.rerun = None;
+        p.pending_input = None;
+        p.pending_keys.clear();
+        p.travel = None;
+        p.sel = None;
+        p.scroll_mode = false;
+        self.dirty_state = true;
+        self.feed_pane(id, b"\x1b[?1049l\x1b[?1l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[=0;1u\x1b[0m\x1b[?25h\x1b[r\x1b[H\x1b[2J");
+        self.panes.get_mut(&id).ok_or("pane is gone")?.spawn(&self.p, self.tx.clone(), gen).map_err(|e| e.to_string())
     }
 
     pub fn size_session(&mut self, name: &str, cols: u16, rows: u16) {
@@ -969,7 +1157,7 @@ impl Server {
             Event::ResetTitle => p.title.clear(),
             Event::PtyWrite(_) | Event::ColorRequest(..) | Event::TextAreaSizeRequest(_) if answered => {}
             Event::PtyWrite(s) => p.write(s.as_bytes()),
-            Event::ClipboardStore(_, text) => copy_to_clipboard(&self.clients, &text),
+            Event::ClipboardStore(_, text) => self.copied(&text),
             Event::ColorRequest(idx, f) => {
                 let rgb = match idx {
                     256 => self.fg_rgb.unwrap_or(Rgb { r: 229, g: 229, b: 229 }),
@@ -982,6 +1170,13 @@ impl Server {
             Event::TextAreaSizeRequest(f) => {
                 let ws = WindowSize { num_lines: p.rows, num_cols: p.cols, cell_width: 8, cell_height: 16 };
                 p.write(f(ws).as_bytes());
+            }
+            Event::Bell if p.agent.is_none() => {
+                if !self.pane_visible(id) {
+                    if let Some((si, wi)) = self.find_pane(id) {
+                        self.sessions[si].windows[wi].bell = true;
+                    }
+                }
             }
             Event::Bell => {
                 if let Some(a) = p.agent.as_mut() {
@@ -1042,7 +1237,7 @@ impl Server {
 
     /// Is this pane on screen in some attached client right now?
     pub fn pane_visible(&self, id: u32) -> bool {
-        self.clients.values().filter(|c| c.attached).any(|c| {
+        self.clients.values().filter(|c| c.attached && !c.suspended).any(|c| {
             self.sessions.iter().find(|s| s.name == c.session).is_some_and(|s| {
                 let w = &s.windows[s.active];
                 if w.zoomed {
@@ -1062,6 +1257,12 @@ impl Server {
     }
 
     pub fn mark_visible_seen(&mut self) {
+        let shown: Vec<String> = self.clients.values().filter(|c| c.attached && !c.suspended).map(|c| c.session.clone()).collect();
+        for s in self.sessions.iter_mut().filter(|s| shown.contains(&s.name)) {
+            if let Some(w) = s.windows.get_mut(s.active) {
+                w.bell = false;
+            }
+        }
         let focused: Vec<u32> = self.panes.keys().copied().filter(|&id| self.pane_focused(id)).collect();
         for id in focused {
             if let Some(a) = self.panes.get_mut(&id).and_then(|p| p.agent.as_mut()) {
@@ -1070,6 +1271,11 @@ impl Server {
                 }
             }
         }
+    }
+
+    /// Something in this window waits for you: an agent, or a bell.
+    pub fn alert(&self, w: &Window) -> bool {
+        w.bell || w.layout.leaves().iter().any(|id| self.panes.get(id).and_then(|p| p.agent.as_ref()).is_some_and(|a| a.waiting()))
     }
 
     pub fn agent_changed(&mut self, id: u32, was_waiting: bool) {
@@ -1365,7 +1571,7 @@ impl Server {
                 }
                 e
             });
-            if expired {
+            if expired | self.over_tick() {
                 self.dirty_render = true;
             }
         }
@@ -1429,7 +1635,7 @@ impl Server {
 
     fn render_client(&mut self, cid: u32) {
         let Some(c) = self.clients.get(&cid) else { return };
-        if c.passthrough.is_some() {
+        if c.passthrough.is_some() || c.suspended {
             return; // the pane's own output goes to that terminal as it is
         }
         let (cols, rows) = (c.cols, c.rows);
@@ -1543,6 +1749,9 @@ impl Server {
                     });
                 }
             }
+            if self.marked == Some(id) && badge.is_none() {
+                badge = Some((" marked ".into(), C::I(6)));
+            }
             if p.scroll_mode || p.offset() > 0 {
                 let total = p.term.grid().history_size();
                 badge = Some((format!(" ↑ {}/{} ", p.offset(), total), C::I(3)));
@@ -1559,6 +1768,7 @@ impl Server {
         }
         self.draw_results(&mut scr, cid);
         self.draw_undo(&mut scr, cid);
+        self.draw_over(&mut scr, cid, w, &rects);
         let hits = self.status_line(&mut scr, cid, si);
         let c = self.clients.get(&cid).unwrap();
         // Mirror the active pane's input modes to the real terminal, so keys like
@@ -1570,7 +1780,8 @@ impl Server {
         if let Some(p) = p {
             let m = *p.term.mode();
             want.app_cursor = m.contains(TermMode::APP_CURSOR);
-            want.paste = m.contains(TermMode::BRACKETED_PASTE);
+            // Pasted into a prompt or a list, a line break must not count as Enter.
+            want.paste = m.contains(TermMode::BRACKETED_PASTE) || c.prompt.is_some() || c.over.is_some();
             // At least "disambiguate" (1), so Shift+Enter and friends arrive distinct; keeptty
             // translates back for programs that didn't ask (see input::legacy_key).
             let own = (m.bits() >> 18) & 0x1f;
@@ -1614,6 +1825,7 @@ impl Server {
                 && p.travel.is_none()
                 && c.results.is_none()
                 && c.undo.is_none()
+                && c.over.is_none()
                 && c.prompt.is_none()
                 && p.offset() == 0
                 && !p.scroll_mode
@@ -1641,6 +1853,20 @@ impl Server {
     fn status_line(&self, scr: &mut Screen, cid: u32, si: usize) -> Vec<(u16, u16, usize)> {
         let c = &self.clients[&cid];
         let y = c.rows - 1;
+        if let Some(pr) = &c.prompt {
+            // A prompt gets the whole line, scrolled so that the place you type at shows.
+            let (before, after, hint) = pr.show();
+            scr.fill(y, C::I(0), C::I(3));
+            let room = (c.cols as usize).saturating_sub(after.chars().count().min(20) + 1);
+            let skip = before.chars().count().saturating_sub(room);
+            let line: String = before.chars().skip(skip).chain(['▏']).chain(after.chars()).collect();
+            let x = scr.text(0, y, &line, C::I(0), C::I(3), 0) + 2;
+            let len = hint.chars().count() as u16;
+            if x + len < c.cols {
+                scr.text(c.cols - len, y, hint, C::I(0), C::I(3), 0);
+            }
+            return vec![];
+        }
         let (bar_fg, bar_bg) = (C::I(0), C::I(2));
         scr.fill(y, bar_fg, bar_bg);
         let s = &self.sessions[si];
@@ -1666,6 +1892,10 @@ impl Server {
                     }
                 }
             }
+            if mark.is_empty() && w.bell {
+                mark = "!";
+                mark_bg = C::I(3);
+            }
             let active = i == s.active;
             let label = format!("{}:{}{}", i, self.window_name(w), if w.zoomed { " Z" } else { "" });
             let at = if active { render::A_BOLD | render::A_INV } else { 0 };
@@ -1679,19 +1909,14 @@ impl Server {
         // Right side: the prefix, scroll mode, a flash message, or the inbox.
         let waiting: Vec<&Pane> = self.panes.values().filter(|p| p.agent.as_ref().is_some_and(|a| a.waiting())).collect();
         let active_pane = self.panes.get(&s.windows[s.active].active);
-        let (text, bg) = if let Some(pr) = &c.prompt {
-            match pr.kind {
-                PromptKind::Search => (format!(" search all history and conversations: {}▏ (Enter · Esc) ", pr.text), C::I(3)),
-                PromptKind::Find(up) => (format!(" find {}: {}▏ ", if up { "above" } else { "below" }, pr.text), C::I(3)),
-            }
-        } else if c.prefix {
-            (format!(" {}: % \" split · o arrows move · c n p windows · z zoom · Space inbox · d detach · ? help ", crate::config::prefix_name()), C::I(3))
-        } else if let Some(conf) = &c.confirm {
-            match conf {
-                Confirm::KillPane(id) => (format!(" close pane %{id}? (y/n) "), C::I(3)),
-            }
+        let (text, bg) = if c.prefix {
+            (format!(" {}: w windows · % \" split · arrows move · z zoom · {} waiting agent · : command · ? all keys ", crate::config::prefix_name(), crate::binds::waiting_key()), C::I(3))
+        } else if let Some(q) = &c.confirm {
+            (format!(" {} (y/n) ", q.ask), C::I(3))
         } else if let Some((f, _)) = &c.flash {
             (format!(" {f} "), C::I(3))
+        } else if let Some(o) = &c.over {
+            (self.over_help(o), C::I(3))
         } else if let Some(b) = &c.undo {
             (Server::undo_help(b).to_string(), C::I(3))
         } else if c.results.is_some() {
@@ -1704,7 +1929,7 @@ impl Server {
             let blocked = waiting.iter().filter(|p| p.agent.as_ref().unwrap().state == Some(State::Blocked)).count();
             let n = waiting.len();
             let what = if blocked > 0 { format!("{n} waiting ({blocked} need you)") } else { format!("{n} done") };
-            (format!(" ● {what} · {} Space ", crate::config::prefix_name()), C::I(3))
+            (format!(" ● {what} · {} {} ", crate::config::prefix_name(), crate::binds::waiting_key()), C::I(3))
         } else {
             let hot = self
                 .panes
@@ -1859,7 +2084,7 @@ impl Server {
                     }
                     restored += 1;
                 }
-                windows.push(Window { id: sw.id, name: sw.name, layout: sw.layout, active: sw.active, zoomed: sw.zoomed, opts: sw.opts });
+                windows.push(Window { name: sw.name, layout: sw.layout, zoomed: sw.zoomed, opts: sw.opts, ..Window::new(sw.id, sw.active) });
             }
             if windows.is_empty() {
                 continue;
@@ -1867,7 +2092,7 @@ impl Server {
             let active = ss.active.min(windows.len() - 1);
             let id = self.next_session;
             self.next_session += 1;
-            self.sessions.push(Session { id, name: ss.name, windows, active, cols: ss.cols, rows: ss.rows, last_used: Instant::now() });
+            self.sessions.push(Session { id, name: ss.name, windows, active, cols: ss.cols, rows: ss.rows, last_used: Instant::now(), recent: vec![] });
         }
         for si in 0..self.sessions.len() {
             self.relayout(si);
@@ -2293,7 +2518,7 @@ impl Server {
                 json!({
                     "id": s.id, "name": s.name, "active": s.active, "cols": s.cols, "rows": s.rows,
                     "windows": s.windows.iter().map(|w| json!({
-                        "id": w.id, "name": self.window_name(w), "active": w.active, "zoomed": w.zoomed, "opts": w.opts,
+                        "id": w.id, "name": self.window_name(w), "active": w.active, "zoomed": w.zoomed, "opts": w.opts, "bell": w.bell,
                         "rects": Self::window_rects(w, Rect { x: 0, y: 0, w: s.cols, h: s.rows })
                             .iter().map(|(id, r)| json!([id, r.x, r.y, r.w, r.h])).collect::<Vec<_>>(),
                         "panes": w.layout.leaves(), "layout": w.layout,
@@ -2349,6 +2574,8 @@ impl Server {
             "inbox": self.inbox(),
             "usage_today_usd": self.usage.today_usd(),
             "keyless": self.relay.as_ref().map(|r| json!({ "port": r.port, "ca": r.ca_path, "bundle": r.bundle_path })),
+            "marked": self.marked,
+            "over": self.clients.values().filter_map(|c| c.over.as_ref().map(|o| self.over_json(c.id, o))).collect::<Vec<_>>(),
             "undo": self.clients.values().filter_map(|c| c.undo.as_ref().map(|b| b.json())).collect::<Vec<_>>(),
             "results": self.clients.values().filter_map(|c| c.results.as_ref().map(|r| json!({ "q": r.q, "busy": r.busy, "n": r.items.len(), "sel": r.sel }))).collect::<Vec<_>>(),
         })

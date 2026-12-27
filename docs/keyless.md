@@ -142,7 +142,7 @@ keeptty keyless allow docs.rs                         # let keyless panes reach 
 | Suite | Result | What it proves |
 |---|---|---|
 | `cargo test` (keyless, relay) | 6 new, 24/24 total | Host matching (no look-alikes, `*`/`*.com` refused), stand-in prefixes, swap only for the tied host, Basic auth, masking split at every byte position, HTTP parsing, dates |
-| `node e2e/keyless.mjs` | 40/40 | Below |
+| `node e2e/keyless.mjs` | 44/44 | Below |
 | `node e2e/keyless-claude.mjs` | 10/10 | The **real** Claude Code in a keyless pane: starts signed in; wrapper and hooks work; its own calls tunnelled; nothing blocked; no errors |
 | `node e2e/keyless-keychain.mjs` | 4/4 | The real login Keychain, with one FAKE item that is removed afterwards: stored there, read by the relay, never in keeptty's files |
 

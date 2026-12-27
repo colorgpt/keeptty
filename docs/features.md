@@ -7,7 +7,12 @@ Everything keeptty does, measured numbers, and its limits. The short version is 
 **A tmux you already know.**
 - One daemon per user owns every shell. Closing the window or the terminal app, or losing SSH, stops nothing.
 - `keeptty` attaches from any terminal (iTerm2, Ghostty, kitty, WezTerm, Terminal.app).
-- Sessions, windows and split panes, with tmux keys after `Ctrl-b`: `% " o arrows z x c n p 0-9 [ d s`.
+- Sessions, windows and split panes, with **tmux's keys after `Ctrl-b`**: every key tmux 3.4 has there works. `e2e/tmux-keys.mjs` presses them in both and compares what happens. `Ctrl-b ?` lists them.
+- **`Ctrl-b w` lists every window of every session,** with what its agent is doing: working, done, or waiting for you, and its question. Up and down move, `Enter` goes there, typing narrows the list, and the chosen window shows underneath.
+- Five keys do something else, because agents need them more: `Space` (the waiting agent), `/` (search all history), `t` (time travel), `r` (run the restored command again) and `-` (split). `tmux_keys = true` in the settings gives them tmux's meaning; keeptty's own then stay on `g`, `F`, `T` and `R`.
+- `Ctrl-b :` runs tmux commands, with `Tab` to complete them. `Ctrl-b C` opens your settings.
+- Not from tmux: plugins, `~/.tmux.conf` and status bar formats. Your own keys go in `[bind]` in the settings.
+- On a Mac: `Ctrl`+arrows may belong to Mission Control (System Settings, Keyboard, Keyboard Shortcuts), and `Alt` keys need "Option as Meta" (or "Esc+") in your terminal's settings.
 - CLI verbs: `ls`, `new`, `split`, `send`, `capture`, `select`, `kill-pane`, `kill-server`.
 
 **Mouse, with no config.**
@@ -60,7 +65,7 @@ Everything keeptty does, measured numbers, and its limits. The short version is 
 - **True color stays on.** Claude drops to 256 colors inside tmux; the wrapper sets `CLAUDE_CODE_TMUX_TRUECOLOR=1` (unless you set it), and escape codes Claude wraps for tmux ("passthrough") are unwrapped.
 - Claude's copy (`tmux load-buffer -w -`) reaches your clipboard.
 - **Safe for everything else.** The shim answers only callers that carry keeptty's `TMUX`. Anything else, and any call with `-L`, `-S`, `-c` or `-C`, runs your real tmux unchanged. Your own tmux servers are never touched. An agent's `tmux kill-server` can't stop keeptty.
-- About 55 tmux commands are understood (targets like `main:0.1`, `%3`, `@2`; formats like `#{pane_id}`, `#{?pane_active,a,b}`, `#S:#I.#P`; flags written the getopt way; `;`-separated command lists). Each call is logged in `keepttyd.log`.
+- About 60 tmux commands are understood (targets like `main:0.1`, `%3`, `@2`; formats like `#{pane_id}`, `#{?pane_active,a,b}`, `#S:#I.#P`; flags written the getopt way; `;`-separated command lists). Each call is logged in `keepttyd.log`.
 - After a crash, team windows come back with their title lines. The lead resumes its conversation; teammates are **not** resumed on their own (the lead starts new ones), and `Ctrl-b r` resumes one if you want it.
 
 **Undo what an agent did to your files.**
@@ -113,7 +118,7 @@ All numbers come from `e2e/e2e.mjs` and a side-by-side run against tmux on an is
 - **Demo:** `node e2e/keyless-demo.mjs` (FAKE keys, a fake API, one minute).
 
 **Your settings, projects as code, privacy, agents as users, upgrades without restarts (M6).** Design and limits: [design.md](design.md).
-- **A config file**, `~/.config/keeptty/config.toml` (or `$KEEPTTY_CONFIG`). `keeptty config init` writes one with every setting commented out. Settings: `prefix` (any `C-x`), `mouse`, `notify`, `keep_awake`, `scrollback`, `shell`, `[history]` (keep, days, max_mb, encrypt, scrub_secrets), `[mcp]` (read, run), and `[bind]` (prefix keys that run keeptty commands, `{pane}` filled in). `keeptty config check` names a bad line; `keeptty config reload` applies changes to the running server.
+- **A config file**, `~/.config/keeptty/config.toml` (or `$KEEPTTY_CONFIG`). `keeptty config init` writes one with every setting commented out. `keeptty config edit` (or `Ctrl-b C`) opens it in your editor, points out mistakes and applies it. Settings: `prefix` (any `C-x`), `tmux_keys`, `mouse`, `notify`, `keep_awake`, `scrollback`, `shell`, `[history]` (keep, days, max_mb, encrypt, scrub_secrets), `[mcp]` (read, run), and `[bind]` (your own keys after the prefix: tmux's commands or keeptty's, `{pane}` filled in). `keeptty config check` names a bad line; `keeptty config reload` applies changes to the running server.
 - **`keeptty up`: a project's layout as code.** A `keeptty.toml` in the project (or a folder above) lists windows, their layouts and panes. Each pane has `run` or `agent`, plus `cwd`, `worktree = "name"` (a git worktree on its own branch under `.keeptty/worktrees/`), `keyless`, and `focus`. `keeptty up` builds it and attaches; `-d` stays detached. If the session is already up, it just attaches.
 - **History is encrypted at rest.** Journals, checkpoints, history segments and their index, and `state.json` are sealed with ChaCha20-Poly1305. The key lives in the macOS login Keychain (item "keeptty"), or a 0600 file in `KEEPTTY_HOME` for tests and machines without one. `history.encrypt = false` turns it off; older plain files still read.
 - **Secrets are scrubbed from history.** Known token formats (Anthropic, OpenAI, GitHub, GitLab, Slack, AWS, Google, Stripe, Hugging Face, npm), JWTs and PEM private keys are replaced with `[secret]***` before they reach the 30-day archive, its index and `keeptty search`. The live screen still shows what you ran.
@@ -158,7 +163,7 @@ All numbers come from `e2e/e2e.mjs` and a side-by-side run against tmux on an is
 - **Agent teams: one real run so far** (12/12 checks). The real Claude Code 2.1.104 picked keeptty's tmux by itself and made 25 tmux calls with no errors. Teammates alpha and beta opened as keeptty panes with title lines, replied, and their panes closed at shutdown. The free test (`e2e/team.mjs`) replays the same calls with a fake lead. A newer Claude may call tmux commands the shim doesn't know yet; it answers those with a tmux-style error, logged in `keepttyd.log`.
 - In that run the Sonnet lead started its teammates on Opus by itself (that's Claude's choice; keeptty passes the command through as typed). Opus teammates were two-thirds of the ~$0.84.
 - **Only Claude started by keeptty's wrapper uses the shim.** Claude Squad, agent-deck and other tools that run `tmux` themselves still use your real tmux. Making them open keeptty panes means setting `TMUX` for them too, which is a later choice.
-- The shim doesn't do tmux control mode (`-C`), hooks (`set-hook`), `run-shell`, `if-shell`, key bindings or `choose-tree`; it says so with an error.
+- The shim doesn't do tmux control mode (`-C`), hooks (`set-hook`), `run-shell` or `if-shell`, and it can't change key bindings or open lists such as `choose-tree` for a program; it says so with an error.
 
 ## Layout
 
@@ -181,5 +186,6 @@ All numbers come from `e2e/e2e.mjs` and a side-by-side run against tmux on an is
 - [src/persist.rs](../src/persist.rs): journal, checkpoints, `state.json`.
 - [src/agent.rs](../src/agent.rs): agent detection, resume commands, OSC 7501/7577 parsing, transcripts.
 - [src/shell.rs](../src/shell.rs): pane environment, zsh integration, the `claude` wrapper, the hooks file, the `bin/tmux` link.
-- [src/tmux.rs](../src/tmux.rs): the tmux shim: argument parsing, targets, formats and about 55 tmux commands, plus the client side that runs your real tmux when the call isn't for keeptty.
+- [src/binds.rs](../src/binds.rs), [src/choose.rs](../src/choose.rs): the table of keys after the prefix and what they run; the lists, help, menus, pane numbers and clock.
+- [src/tmux.rs](../src/tmux.rs): the tmux shim: argument parsing, targets, formats and about 60 tmux commands, plus the client side that runs your real tmux when the call isn't for keeptty.
 - [src/render.rs](../src/render.rs), [src/layout.rs](../src/layout.rs), [src/osc.rs](../src/osc.rs), [src/procinfo.rs](../src/procinfo.rs), [src/proto.rs](../src/proto.rs): drawing, split tree, OSC scanner, process info, wire format.

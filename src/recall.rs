@@ -9,10 +9,11 @@ use alacritty_terminal::term::Term;
 
 use crate::history::{self, Hit, Live, Player};
 use crate::input::Key;
+use crate::layout::Rect;
 use crate::pane::Pane;
 use crate::persist::now_ms;
 use crate::render::{Screen, Sel, A_BOLD, A_INV, C, RC};
-use crate::server::{copy_to_clipboard, Item, Msg, Prompt, PromptKind, Results, Server};
+use crate::server::{Item, Msg, Prompt, PromptKind, Results, Server};
 use crate::transcripts::THit;
 
 /// What the history archive records about a pane.
@@ -69,6 +70,85 @@ fn find_and_show<T: EventListener>(term: &mut Term<T>, sel: &mut Option<Sel>, q:
     *sel = Some(Sel { a: (l, col), b: (l, col + len.saturating_sub(1)) });
     history::show_line(term, l);
     true
+}
+
+impl Prompt {
+    /// The line as shown: what is before the place you type at, what is after it, and a hint.
+    pub fn show(&self) -> (String, String, &'static str) {
+        let (label, hint) = match self.kind {
+            PromptKind::Search => (" search all history and conversations: ", " Enter · Esc "),
+            PromptKind::Find(true) => (" find above: ", " Enter · Esc "),
+            PromptKind::Find(false) => (" find below: ", " Enter · Esc "),
+            PromptKind::Command => (" :", " Tab completes · ↑ earlier ones · Esc "),
+            PromptKind::RenameWindow(_) => (" name this window: ", " empty: automatic · Esc "),
+            PromptKind::RenameSession(_) => (" name this session: ", " Enter · Esc "),
+            PromptKind::GoWindow => (" go to window (number or name): ", " Enter · Esc "),
+            PromptKind::MoveWindow(_) => (" move this window to number (or session:): ", " Enter · Esc "),
+            PromptKind::FindWindow => (" find a window by the text in it: ", " Enter · Esc "),
+            PromptKind::Key => (" press a key to hear what it does after the prefix ", ""),
+        };
+        let at = self.byte(self.cur);
+        (format!("{label}{}", &self.text[..at]), self.text[at..].to_string(), hint)
+    }
+
+    /// The byte position of character `i`.
+    fn byte(&self, i: usize) -> usize {
+        self.text.char_indices().nth(i).map(|c| c.0).unwrap_or(self.text.len())
+    }
+
+    pub fn insert(&mut self, c: char) {
+        let at = self.byte(self.cur);
+        self.text.insert(at, c);
+        self.cur += 1;
+    }
+
+    /// Takes out the characters from `a` to `b`.
+    fn cut(&mut self, a: usize, b: usize) {
+        let (from, to) = (self.byte(a), self.byte(b));
+        self.text.replace_range(from..to, "");
+        self.cur = a;
+    }
+
+    /// Typing and moving within the line, as in a shell.
+    pub fn edit(&mut self, key: Key) {
+        let n = self.text.chars().count();
+        match key {
+            Key::Char(c) => self.insert(c),
+            Key::Backspace if self.cur > 0 => self.cut(self.cur - 1, self.cur),
+            Key::Delete | Key::Ctrl('d') if self.cur < n => self.cut(self.cur, self.cur + 1),
+            Key::Left | Key::Ctrl('b') => self.cur = self.cur.saturating_sub(1),
+            Key::Right | Key::Ctrl('f') => self.cur = (self.cur + 1).min(n),
+            Key::Home | Key::Ctrl('a') => self.cur = 0,
+            Key::End | Key::Ctrl('e') => self.cur = n,
+            Key::Ctrl('u') => self.cut(0, n),
+            Key::Ctrl('k') => self.cut(self.cur, n),
+            Key::Ctrl('w') => {
+                let before: Vec<char> = self.text.chars().take(self.cur).collect();
+                let word = before.iter().rposition(|c| !c.is_whitespace()).map(|e| before[..e].iter().rposition(|c| c.is_whitespace()).map_or(0, |s| s + 1));
+                self.cut(word.unwrap_or(0), self.cur);
+            }
+            _ => {}
+        }
+    }
+
+    /// Tab at the command line: finishes the command's name as far as it is clear. Returns the
+    /// names that are left, if there are several.
+    fn complete(&mut self) -> Option<String> {
+        let before: String = self.text.chars().take(self.cur).collect();
+        let start = before.rfind(';').map(|i| before[i + 1..].trim_start()).unwrap_or(before.trim_start()).to_string();
+        if start.is_empty() || start.contains(' ') {
+            return None;
+        }
+        let names = crate::binds::complete(&start);
+        let first = *names.first()?;
+        let same = (0..=first.len()).rev().find(|&n| names.iter().all(|x| x.starts_with(&first[..n]))).unwrap_or(0);
+        first[start.len().min(same)..same].chars().for_each(|c| self.insert(c));
+        if names.len() == 1 {
+            self.insert(' ');
+            return None;
+        }
+        (same == start.len()).then(|| names.join("  "))
+    }
 }
 
 impl Server {
@@ -173,58 +253,89 @@ impl Server {
         self.dirty_render = true;
         let Some(c) = self.clients.get_mut(&cid) else { return };
         let Some(pr) = c.prompt.as_mut() else { return };
+        if matches!(pr.kind, PromptKind::Key) {
+            c.prompt = None;
+            let name = crate::binds::name_of(key);
+            let msg = match crate::binds::find(key) {
+                Some((cmd, note, _)) => format!("{name}: {note} ({cmd})"),
+                None => format!("{name}: does nothing"),
+            };
+            return self.flash_to(cid, msg);
+        }
         match key {
-            Key::Char(ch) => pr.text.push(ch),
-            Key::Backspace => {
-                pr.text.pop();
-            }
-            Key::Ctrl('u') => pr.text.clear(),
             Key::Esc | Key::Ctrl('c') | Key::Ctrl('g') => c.prompt = None,
             Key::Enter => {
                 let pr = c.prompt.take().unwrap();
-                let q = pr.text.trim().to_string();
-                if q.is_empty() {
-                    return;
-                }
-                match pr.kind {
-                    PromptKind::Search => self.start_search(cid, q),
-                    PromptKind::Find(up) => {
-                        let Some(id) = self.active_pane_of(cid) else { return };
-                        if let Some(p) = self.panes.get_mut(&id) {
-                            p.find = Some((q.clone(), up));
-                            if let Some(t) = p.travel.as_mut() {
-                                t.sel = None;
-                            } else {
-                                p.sel = None;
-                            }
-                        }
-                        if !self.find_in(id, &q, up) {
-                            self.flash_to(cid, format!("“{q}” not found {}", if up { "above" } else { "below" }));
-                        }
-                    }
+                self.prompt_done(cid, pr);
+            }
+            Key::Up | Key::Down if matches!(pr.kind, PromptKind::Command) => {
+                let n = self.typed_cmds.len();
+                pr.back = if key == Key::Up { (pr.back + 1).min(n) } else { pr.back.saturating_sub(1) };
+                pr.text = if pr.back > 0 { self.typed_cmds[n - pr.back].clone() } else { String::new() };
+                pr.cur = pr.text.chars().count();
+            }
+            Key::Tab if matches!(pr.kind, PromptKind::Command) => {
+                if let Some(names) = pr.complete() {
+                    self.flash_to(cid, names);
                 }
             }
-            _ => {}
+            k => pr.edit(k),
+        }
+    }
+
+    /// Enter in a prompt.
+    fn prompt_done(&mut self, cid: u32, pr: Prompt) {
+        let q = pr.text.trim().to_string();
+        let words = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cmd = match pr.kind {
+            // An empty name goes back to the automatic one.
+            PromptKind::RenameWindow(id) => words(&["rename-window", "-t", &format!("@{id}"), "--", &q]),
+            _ if q.is_empty() => return,
+            PromptKind::RenameSession(id) => words(&["rename-session", "-t", &format!("${id}"), "--", &q]),
+            PromptKind::GoWindow => words(&["select-window", "-t", &if q.contains(':') { q } else { format!(":{q}") }]),
+            PromptKind::MoveWindow(id) => words(&["move-window", "-s", &format!("@{id}"), "-t", &q]),
+            PromptKind::Command => return self.run_typed(cid, q),
+            PromptKind::FindWindow => return self.find_windows(cid, q),
+            PromptKind::Search => return self.start_search(cid, q),
+            PromptKind::Key => return,
+            PromptKind::Find(up) => {
+                let Some(id) = self.active_pane(cid) else { return };
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.find = Some((q.clone(), up));
+                    if let Some(t) = p.travel.as_mut() {
+                        t.sel = None;
+                    } else {
+                        p.sel = None;
+                    }
+                }
+                if !self.find_in(id, &q, up) {
+                    self.flash_to(cid, format!("“{q}” not found {}", if up { "above" } else { "below" }));
+                }
+                return;
+            }
+        };
+        if let Err(e) = self.tmux_for(cid, &cmd) {
+            self.flash_to(cid, e);
         }
     }
 
     pub fn open_prompt(&mut self, cid: u32, kind: PromptKind) {
+        self.open_prompt_with(cid, kind, String::new());
+    }
+
+    /// Opens a prompt with something typed already, such as the name to change.
+    pub fn open_prompt_with(&mut self, cid: u32, kind: PromptKind, text: String) {
         if let Some(c) = self.clients.get_mut(&cid) {
-            c.prompt = Some(Prompt { kind, text: String::new() });
+            c.flash = None;
+            c.prompt = Some(Prompt { kind, cur: text.chars().count(), text, back: 0 });
         }
         self.dirty_render = true;
     }
 
-    fn flash_to(&mut self, cid: u32, s: String) {
+    pub fn flash_to(&mut self, cid: u32, s: String) {
         if let Some(c) = self.clients.get_mut(&cid) {
             c.flash(s);
         }
-    }
-
-    fn active_pane_of(&self, cid: u32) -> Option<u32> {
-        let c = self.clients.get(&cid)?;
-        let s = self.sessions.iter().find(|s| s.name == c.session)?;
-        Some(s.windows[s.active].active)
     }
 
     /// Finds the next match in a pane's scrollback (or in its time travel screen).
@@ -303,7 +414,7 @@ impl Server {
                         self.go_to_pane(cid, id);
                         id
                     }
-                    None => match self.active_pane_of(cid) {
+                    None => match self.active_pane(cid) {
                         Some(id) => id,
                         None => return,
                     },
@@ -363,6 +474,7 @@ impl Server {
     pub fn travel_key(&mut self, cid: u32, id: u32, key: Key) {
         self.dirty_render = true;
         let mut msg: Option<String> = None;
+        let mut copied = None;
         match key {
             Key::Char('/') => return self.open_prompt(cid, PromptKind::Find(true)),
             Key::Char('?') => return self.open_prompt(cid, PromptKind::Find(false)),
@@ -402,7 +514,7 @@ impl Server {
             Key::PgDn | Key::Char('d') | Key::Ctrl('d') | Key::Char(' ') => t.scroll(-page),
             Key::Char('y') => {
                 let text = t.screen_text();
-                copy_to_clipboard(&self.clients, &text);
+                copied = Some(text.clone());
                 msg = Some(format!("copied this screen ({} lines)", text.lines().count()));
             }
             Key::Char('q') | Key::Esc | Key::Enter | Key::Ctrl('c') => {
@@ -410,6 +522,9 @@ impl Server {
                 p.find = None;
             }
             _ => msg = Some("time travel: ← → moments · [ ] minute · { } 10 min · g G ends · / find · y copy · q live".into()),
+        }
+        if let Some(t) = copied {
+            self.copied(&t);
         }
         if let Some(m) = msg {
             self.flash_to(cid, m);
@@ -428,20 +543,7 @@ impl Server {
         }
         let (x0, y0, w, h) = (0u16, 0u16, cols, rows);
         let inner = (w - 2) as usize;
-        for y in y0..y0 + h {
-            for x in x0..x0 + w {
-                let ch = match (x == x0, x == x0 + w - 1, y == y0, y == y0 + h - 1) {
-                    (true, _, true, _) => '╭',
-                    (_, true, true, _) => '╮',
-                    (true, _, _, true) => '╰',
-                    (_, true, _, true) => '╯',
-                    (_, _, true, _) | (_, _, _, true) => '─',
-                    (true, _, _, _) | (_, true, _, _) => '│',
-                    _ => ' ',
-                };
-                scr.set(x, y, RC::styled(ch, C::I(6), C::D, 0));
-            }
-        }
+        scr.frame(Rect { x: x0, y: y0, w, h }, C::I(6));
         let title = if r.busy {
             format!(" searching all history and conversations for “{}”… ", r.q)
         } else {
@@ -483,5 +585,43 @@ impl Server {
         let t = p.travel.as_ref()?;
         let now = now_ms();
         Some(format!(" ⏪ {} · {} · {} ", history::fmt_when(t.at, now), history::fmt_ago(t.at, now), t.name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_a_prompt() {
+        let mut p = Prompt { kind: PromptKind::Command, text: String::new(), cur: 0, back: 0 };
+        "né one two".chars().for_each(|c| p.edit(Key::Char(c)));
+        p.edit(Key::Ctrl('w'));
+        assert_eq!(p.text, "né one ");
+        p.edit(Key::Home);
+        p.edit(Key::Right);
+        p.edit(Key::Right);
+        p.edit(Key::Backspace);
+        assert_eq!((p.text.as_str(), p.cur), ("n one ", 1));
+        p.edit(Key::Delete);
+        assert_eq!(p.text, "none ");
+        assert_eq!(p.show().0, " :n");
+        assert_eq!(p.show().1, "one ");
+        p.edit(Key::Ctrl('k'));
+        assert_eq!(p.text, "n");
+        p.edit(Key::Ctrl('u'));
+        assert_eq!((p.text.as_str(), p.cur), ("", 0));
+        p.edit(Key::Backspace);
+    }
+
+    #[test]
+    fn completing_a_command() {
+        let mut p = Prompt { kind: PromptKind::Command, text: "split".into(), cur: 5, back: 0 };
+        assert_eq!(p.complete(), None);
+        assert_eq!(p.text, "split-window ");
+        let mut p = Prompt { kind: PromptKind::Command, text: "new-window ; swap".into(), cur: 17, back: 0 };
+        assert_eq!(p.complete(), None, "swap- is as far as it is clear");
+        assert_eq!(p.text, "new-window ; swap-");
+        assert_eq!(p.complete().as_deref(), Some("swap-pane  swap-window"));
     }
 }

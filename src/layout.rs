@@ -144,44 +144,151 @@ impl Node {
         }
     }
 
-    /// Sets the width (`Dir::H`) or height (`Dir::V`) of `target` by moving the nearest
-    /// border in that direction. `r` is the area this node fills.
-    pub fn resize(&mut self, r: Rect, target: u32, dir: Dir, size: u16) -> bool {
-        let Node::Split { dir: d, ratio, a, b } = self else { return false };
-        let (ra, rb, _) = split_rect(r, *d, *ratio);
-        let in_a = a.contains(target);
-        if !in_a && !b.contains(target) {
-            return false;
+    /// The rows and columns `target` sits in, innermost first: the path to the split at the
+    /// top of each, its direction, and which of its parts holds `target`. Splits of one
+    /// direction right inside each other are one row, as in tmux (a | b | c).
+    fn around(&self, target: u32) -> Vec<(Vec<u8>, Dir, usize)> {
+        let mut out: Vec<(Vec<u8>, Dir, usize)> = vec![];
+        let (mut n, mut path) = (self, vec![]);
+        while let Node::Split { dir, a, b, .. } = n {
+            if out.last().is_none_or(|l| l.1 != *dir) {
+                out.push((path.clone(), *dir, 0));
+            }
+            if a.contains(target) {
+                path.push(0);
+                n = a;
+            } else if b.contains(target) {
+                out.last_mut().unwrap().2 += a.count(*dir);
+                path.push(1);
+                n = b;
+            } else {
+                return vec![];
+            }
         }
-        if (in_a && a.resize(ra, target, dir, size)) || (!in_a && b.resize(rb, target, dir, size)) {
-            return true;
-        }
-        if *d != dir {
-            return false;
-        }
-        let total = if dir == Dir::H { r.w } else { r.h };
-        let avail = total.saturating_sub(1).max(2);
-        let s = size.clamp(1, avail - 1) as f32;
-        *ratio = if in_a { s / avail as f32 } else { (avail as f32 - s) / avail as f32 };
-        true
+        out.reverse();
+        out
     }
 
-    /// Gives every split a ratio that shares space evenly among the panes on each side.
-    pub fn spread(&mut self) {
-        if let Node::Split { dir, ratio, a, b } = self {
-            let (na, nb) = (a.count(*dir) as f32, b.count(*dir) as f32);
-            *ratio = na / (na + nb);
-            a.spread();
-            b.spread();
-        }
-    }
-
-    /// How many panes lie side by side (H) or stacked (V) in this subtree.
+    /// How many parts a row (H) or column (V) has.
     fn count(&self, dir: Dir) -> usize {
         match self {
-            Node::Leaf { .. } => 1,
             Node::Split { dir: d, a, b, .. } if *d == dir => a.count(dir) + b.count(dir),
-            Node::Split { a, b, .. } => a.count(dir).max(b.count(dir)),
+            _ => 1,
+        }
+    }
+
+    /// The smallest width (H) or height (V) that still shows every pane.
+    fn least(&self, dir: Dir) -> u16 {
+        match self {
+            Node::Leaf { .. } => 1,
+            Node::Split { dir: d, a, b, .. } if *d == dir => a.least(dir) + 1 + b.least(dir),
+            Node::Split { a, b, .. } => a.least(dir).max(b.least(dir)),
+        }
+    }
+
+    /// Size and smallest size of every part of the row or column at this node.
+    fn parts(&self, r: Rect, dir: Dir, out: &mut Vec<(u16, u16)>) {
+        match self {
+            Node::Split { dir: d, ratio, a, b } if *d == dir => {
+                let (ra, rb, _) = split_rect(r, dir, *ratio);
+                a.parts(ra, dir, out);
+                b.parts(rb, dir, out);
+            }
+            _ => out.push((if dir == Dir::H { r.w } else { r.h }, self.least(dir))),
+        }
+    }
+
+    /// Gives the parts of the row or column at this node these sizes.
+    fn set_parts(&mut self, dir: Dir, sizes: &[u16]) {
+        if let Node::Split { dir: d, ratio, a, b } = self {
+            if *d != dir {
+                return;
+            }
+            let (left, right) = sizes.split_at(a.count(dir));
+            let len = |v: &[u16]| v.iter().map(|&x| x as f32).sum::<f32>() + v.len().saturating_sub(1) as f32;
+            *ratio = len(left) / (len(left) + len(right)).max(1.0);
+            a.set_parts(dir, left);
+            b.set_parts(dir, right);
+        }
+    }
+
+    fn rect_at(&self, path: &[u8], r: Rect) -> Rect {
+        match (self, path) {
+            (Node::Split { dir, ratio, a, b }, [side, rest @ ..]) => {
+                let (ra, rb, _) = split_rect(r, *dir, *ratio);
+                if *side == 0 { a.rect_at(rest, ra) } else { b.rect_at(rest, rb) }
+            }
+            _ => r,
+        }
+    }
+
+    /// Moves the border after `target` (before it, for the last pane of a row or column) by
+    /// `change` cells: right or down when positive, like tmux `resize-pane -R -D -L -U`.
+    /// A neighbor that is down to one cell passes the change on to the next one.
+    pub fn resize_by(&mut self, area: Rect, target: u32, dir: Dir, change: i32) -> bool {
+        let Some((path, _, i)) = self.around(target).into_iter().find(|c| c.1 == dir) else { return false };
+        let r = self.rect_at(&path, area);
+        let Some(top) = self.at_path(&path) else { return false };
+        let mut parts = vec![];
+        top.parts(r, dir, &mut parts);
+        let i = i.min(parts.len() - 2);
+        let (to, from): (usize, Vec<usize>) = if change > 0 { (i, (i + 1..parts.len()).collect()) } else { (i + 1, (0..=i).rev().collect()) };
+        let want = change.unsigned_abs().min(u16::MAX as u32) as u16;
+        let mut left = want;
+        for j in from {
+            let k = left.min(parts[j].0.saturating_sub(parts[j].1));
+            parts[j].0 -= k;
+            parts[to].0 += k;
+            left -= k;
+        }
+        if left < want {
+            top.set_parts(dir, &parts.iter().map(|p| p.0).collect::<Vec<_>>());
+        }
+        left < want
+    }
+
+    /// Sets the width (`Dir::H`) or height (`Dir::V`) of `target` (tmux `resize-pane -x -y`).
+    pub fn resize(&mut self, area: Rect, target: u32, dir: Dir, size: u16) -> bool {
+        let Some((path, _, i)) = self.around(target).into_iter().find(|c| c.1 == dir) else { return false };
+        let r = self.rect_at(&path, area);
+        let mut parts = vec![];
+        if let Some(top) = self.at_path(&path) {
+            top.parts(r, dir, &mut parts);
+        }
+        let change = size.max(1) as i32 - parts[i].0 as i32;
+        self.resize_by(area, target, dir, if i + 1 == parts.len() { -change } else { change })
+    }
+
+    /// Shares the row or column around `target` out evenly; if it already is, the one around
+    /// that (tmux `select-layout -E`).
+    pub fn spread_around(&mut self, area: Rect, target: u32) -> bool {
+        for (path, dir, _) in self.around(target) {
+            let r = self.rect_at(&path, area);
+            let Some(top) = self.at_path(&path) else { continue };
+            let mut parts = vec![];
+            top.parts(r, dir, &mut parts);
+            let (n, total) = (parts.len() as u16, parts.iter().map(|p| p.0).sum::<u16>());
+            let even: Vec<u16> = (0..n).map(|i| total / n + u16::from(i < total % n)).collect();
+            if even.iter().zip(&parts).any(|(e, p)| *e != p.0) {
+                top.set_parts(dir, &even);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Puts these panes in the layout's places, in order.
+    pub fn set_leaves(&mut self, ids: &mut impl Iterator<Item = u32>) {
+        match self {
+            Node::Leaf { pane } => {
+                if let Some(id) = ids.next() {
+                    *pane = id;
+                }
+            }
+            Node::Split { a, b, .. } => {
+                a.set_leaves(ids);
+                b.set_leaves(ids);
+            }
         }
     }
 
@@ -300,26 +407,28 @@ fn overlap(a0: u16, alen: u16, b0: u16, blen: u16) -> i32 {
     e - s
 }
 
-/// The pane next to `cur` in a direction (dx, dy), preferring the one that overlaps most.
-pub fn neighbor(rects: &[(u32, Rect)], cur: u32, dx: i32, dy: i32) -> Option<u32> {
+/// The pane next to `cur` in a direction (dx, dy), the way tmux picks it: past the window's
+/// edge it comes back in on the other side, and of several neighbors the one used last wins
+/// (`recent`: newest first), then the one that shares the longest border.
+pub fn neighbor(rects: &[(u32, Rect)], cur: u32, dx: i32, dy: i32, area: Rect, recent: &[u32]) -> Option<u32> {
     let c = rects.iter().find(|r| r.0 == cur)?.1;
-    let mut best: Option<(u32, i32)> = None;
-    for &(id, r) in rects {
-        if id == cur {
-            continue;
-        }
-        let score = match (dx, dy) {
-            (1, 0) if r.x == c.x + c.w + 1 => overlap(r.y, r.h, c.y, c.h),
-            (-1, 0) if r.x + r.w + 1 == c.x => overlap(r.y, r.h, c.y, c.h),
-            (0, 1) if r.y == c.y + c.h + 1 => overlap(r.x, r.w, c.x, c.w),
-            (0, -1) if r.y + r.h + 1 == c.y => overlap(r.x, r.w, c.x, c.w),
-            _ => 0,
-        };
-        if score > 0 && best.is_none_or(|b| score > b.1) {
-            best = Some((id, score));
-        }
-    }
-    best.map(|b| b.0)
+    rects
+        .iter()
+        .filter(|(id, _)| *id != cur)
+        .filter_map(|&(id, r)| {
+            let touches = match (dx, dy) {
+                (1, 0) => r.x == if c.x + c.w >= area.x + area.w { area.x } else { c.x + c.w + 1 },
+                (-1, 0) => r.x + r.w == if c.x <= area.x { area.x + area.w } else { c.x - 1 },
+                (0, 1) => r.y == if c.y + c.h >= area.y + area.h { area.y } else { c.y + c.h + 1 },
+                (0, -1) => r.y + r.h == if c.y <= area.y { area.y + area.h } else { c.y - 1 },
+                _ => false,
+            };
+            let shared = if dx != 0 { overlap(r.y, r.h, c.y, c.h) } else { overlap(r.x, r.w, c.x, c.w) };
+            let used = recent.iter().position(|&x| x == id).unwrap_or(usize::MAX);
+            (touches && shared > 0).then_some((used, -shared, id))
+        })
+        .min()
+        .map(|best| best.2)
 }
 
 #[cfg(test)]
@@ -333,11 +442,15 @@ mod tests {
         assert!(n.split(2, Dir::V, 3));
         assert_eq!(n.leaves(), vec![1, 2, 3]);
         let mut rects = vec![];
-        n.rects(Rect { x: 0, y: 0, w: 81, h: 24 }, &mut rects);
+        let area = Rect { x: 0, y: 0, w: 81, h: 24 };
+        n.rects(area, &mut rects);
         assert_eq!(rects[0].1, Rect { x: 0, y: 0, w: 40, h: 24 });
         assert_eq!(rects[1].1.x, 41);
-        assert_eq!(neighbor(&rects, 1, 1, 0), Some(2));
-        assert_eq!(neighbor(&rects, 2, 0, 1), Some(3));
+        assert_eq!(neighbor(&rects, 1, 1, 0, area, &[]), Some(2));
+        assert_eq!(neighbor(&rects, 2, 0, 1, area, &[]), Some(3));
+        assert_eq!(neighbor(&rects, 1, 1, 0, area, &[1, 3, 2]), Some(3), "the one used last");
+        assert_eq!(neighbor(&rects, 2, 1, 0, area, &[]), Some(1), "past the edge, back in on the left");
+        assert_eq!(neighbor(&rects, 1, 0, 1, area, &[]), None);
         let n = n.remove(2).unwrap();
         assert_eq!(n.leaves(), vec![1, 3]);
         assert!(n.remove(1).unwrap().remove(3).is_none());
@@ -364,5 +477,45 @@ mod tests {
         let mut r2 = vec![];
         s.rects(area, &mut r2);
         assert_eq!(r2[1].1.w, 70);
+    }
+
+    /// Widths of the panes, left to right, after a change. The numbers are tmux 3.4's.
+    #[test]
+    fn moves_borders_like_tmux() {
+        let area = Rect { x: 0, y: 0, w: 100, h: 30 };
+        let widths = |n: &Node| {
+            let mut v = vec![];
+            n.rects(area, &mut v);
+            v.iter().map(|r| r.1.w).collect::<Vec<_>>()
+        };
+        let mut n = Node::Leaf { pane: 1 };
+        n.split(1, Dir::H, 2);
+        n.split(2, Dir::H, 3);
+        assert_eq!(widths(&n), [50, 24, 24]);
+        let mut m = n.clone();
+        assert!(m.resize_by(area, 2, Dir::H, 5));
+        assert_eq!(widths(&m), [50, 29, 19]);
+        let mut m = n.clone();
+        assert!(m.resize_by(area, 2, Dir::H, -5));
+        assert_eq!(widths(&m), [50, 19, 29]);
+        let mut m = n.clone();
+        assert!(m.resize_by(area, 3, Dir::H, -5), "the last pane moves the border before it");
+        assert_eq!(widths(&m), [50, 19, 29]);
+        let mut m = n.clone();
+        assert!(m.resize_by(area, 1, Dir::H, 35));
+        assert_eq!(widths(&m), [85, 1, 12], "a neighbor with one cell left passes it on");
+        assert!(!m.resize_by(area, 1, Dir::V, 5), "nothing above or below");
+        // The tree's shape doesn't matter: ((1 | 2) | 3) is the same row.
+        let mut l = Node::Leaf { pane: 1 };
+        l.split(1, Dir::H, 3);
+        l.split(1, Dir::H, 2);
+        assert_eq!(widths(&l), [25, 24, 49]);
+        assert!(l.resize_by(area, 2, Dir::H, 3));
+        assert_eq!(widths(&l), [25, 27, 46]);
+        assert!(l.spread_around(area, 2));
+        assert_eq!(widths(&l), [33, 33, 32]);
+        assert!(!l.spread_around(area, 2), "already even");
+        l.set_leaves(&mut [3, 1, 2].into_iter());
+        assert_eq!(l.leaves(), [3, 1, 2]);
     }
 }

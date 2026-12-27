@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     /// The prefix key, like tmux: "C-b" (default), "C-a", "C-space" ...
     pub prefix: String,
+    /// Space, /, t, r and - after the prefix do what they do in tmux, and the lists take vi keys.
+    pub tmux_keys: bool,
     /// Mouse: wheel scroll, click to focus, drag to copy. Off gives the mouse to your terminal.
     pub mouse: bool,
     /// Desktop notifications when an agent needs you (macOS; Linux via notify-send).
@@ -29,7 +31,8 @@ pub struct Config {
     pub history: History,
     pub mcp: Mcp,
     pub undo: Undo,
-    /// Extra keys after the prefix: key → keeptty command, e.g. `g = "new-window -c ~/code"`.
+    /// Extra keys after the prefix: key → command, e.g. `v = "split-window -h"` (tmux's
+    /// commands, the `keeptty` command's, or keeptty's own such as `next-waiting`).
     pub bind: BTreeMap<String, String>,
 }
 
@@ -79,6 +82,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             prefix: "C-b".into(),
+            tmux_keys: false,
             mouse: true,
             notify: true,
             keep_awake: true,
@@ -123,7 +127,7 @@ pub fn load() -> Result<Config, String> {
             let c: Config = toml::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
             parse_key(&c.prefix).ok_or_else(|| format!("{}: prefix {:?} isn't a key like \"C-b\" or \"C-a\"", p.display(), c.prefix))?;
             for k in c.bind.keys() {
-                parse_key(k).ok_or_else(|| format!("{}: [bind] {k:?} isn't a key like \"g\" or \"C-g\"", p.display()))?;
+                crate::binds::parse_name(k).ok_or_else(|| format!("{}: [bind] {k:?} isn't a key like \"v\", \"C-g\", \"M-1\" or \"C-Up\"", p.display()))?;
             }
             Ok(c)
         }
@@ -244,7 +248,7 @@ pub fn split_words(s: &str) -> Vec<String> {
     out
 }
 
-/// `keeptty config [show|init|check|reload|path]`.
+/// `keeptty config [show|init|edit|check|reload|path]`.
 pub fn cli(args: &[String]) -> anyhow::Result<i32> {
     let p = path();
     match args.get(1).map(String::as_str) {
@@ -265,13 +269,11 @@ pub fn cli(args: &[String]) -> anyhow::Result<i32> {
                 println!("{} already exists; nothing changed.", p.display());
                 return Ok(0);
             }
-            if let Some(d) = p.parent() {
-                std::fs::create_dir_all(d)?;
-            }
-            std::fs::write(&p, TEMPLATE)?;
+            write_template(&p)?;
             println!("Wrote {} (every line commented out: the defaults). Edit it, then: keeptty config reload", p.display());
             Ok(0)
         }
+        Some("edit") => edit(&p),
         Some("check") => match load() {
             Ok(_) => {
                 println!("{}: ok", p.display());
@@ -287,10 +289,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<i32> {
                 eprintln!("{e}");
                 return Ok(1);
             }
-            match crate::client::query(&["config-reload"])? {
-                Some(out) => println!("{out}"),
-                None => println!("no keeptty server is running; the settings apply when it starts"),
-            }
+            tell_server()?;
             Ok(0)
         }
         Some("path") => {
@@ -298,16 +297,57 @@ pub fn cli(args: &[String]) -> anyhow::Result<i32> {
             Ok(0)
         }
         Some(x) => {
-            eprintln!("keeptty config: unknown {x:?}. Try: keeptty config [show|init|check|reload|path]");
+            eprintln!("keeptty config: unknown {x:?}. Try: keeptty config [show|init|edit|check|reload|path]");
             Ok(1)
         }
     }
+}
+
+fn write_template(p: &std::path::Path) -> std::io::Result<()> {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(p, TEMPLATE)
+}
+
+fn tell_server() -> anyhow::Result<()> {
+    match crate::client::query(&["config-reload"])? {
+        Some(out) => println!("{out}"),
+        None => println!("no keeptty server is running; the settings apply when it starts"),
+    }
+    Ok(())
+}
+
+/// `keeptty config edit` (`Ctrl-b C`): opens the file in your editor, and puts it to use when
+/// you leave the editor. A mistake in it is shown, and you can go back to fix it.
+fn edit(p: &std::path::Path) -> anyhow::Result<i32> {
+    if !p.exists() {
+        write_template(p)?;
+    }
+    let editor = ["VISUAL", "EDITOR"].iter().filter_map(|v| std::env::var(v).ok()).find(|v| !v.trim().is_empty()).unwrap_or_else(|| "vi".into());
+    loop {
+        let words = split_words(&editor);
+        let ok = std::process::Command::new(&words[0]).args(&words[1..]).arg(p).status().map_err(|e| anyhow::anyhow!("{editor}: {e}"))?.success();
+        if !ok {
+            eprintln!("{editor} ended with an error; the settings stay as they were");
+            return Ok(1);
+        }
+        let Err(e) = load() else { break };
+        eprintln!("{e}\nEnter: back to the file · Ctrl-c: leave it (the old settings stay)");
+        if std::io::stdin().read_line(&mut String::new())? == 0 {
+            return Ok(1);
+        }
+    }
+    tell_server()?;
+    Ok(0)
 }
 
 pub const TEMPLATE: &str = r#"# keeptty settings. Every line is optional; delete what you don't change.
 # After editing: keeptty config reload   (or restart: keeptty kill-server --keep)
 
 # prefix = "C-b"          # the key before keeptty keys, like tmux ("C-a" for screen habits)
+# tmux_keys = false       # true: Space / t r - after the prefix do what they do in tmux (keeptty's
+                          # own meanings stay on g F T R), and the lists take vi keys
 # mouse = true            # wheel scroll, click to focus, drag to copy
 # notify = true           # desktop notification when an agent needs you
 # keep_awake = true       # keep the Mac awake while agents work (macOS)
@@ -333,9 +373,12 @@ pub const TEMPLATE: &str = r#"# keeptty settings. Every line is optional; delete
 # run = true               # agents may open scratch panes and run commands in them
 
 [bind]
-# Extra keys after the prefix: key = "keeptty command"
-# g = "new-window -c ~/code"
-# C-l = "send -t {pane} C-l"
+# Your own keys after the prefix: key = "command". Commands are tmux's (split-window -h), the
+# keeptty command's (up) or keeptty's own: next-waiting, search, time-travel, undo, copy-answer,
+# rerun, share. "" makes a key do nothing. Keys: v, C-g, M-1, C-Up, F ...
+# v = "split-window -h"
+# N = "new-window -c ~/code"
+# C-l = "send-keys C-l"
 "#;
 
 #[cfg(test)]
@@ -351,6 +394,8 @@ mod tests {
         assert_eq!(parse_key("F1"), None);
         assert_eq!(split_words(r#"new-window -c "~/my code" 'a b' c\ d"#), vec!["new-window", "-c", "~/my code", "a b", "c d"]);
         let c: Config = toml::from_str("prefix = \"C-a\"\n[history]\ndays = 7\n[bind]\ng = \"new-window\"\n").unwrap();
+        assert!(!c.tmux_keys);
+        toml::from_str::<Config>(TEMPLATE).unwrap();
         assert_eq!(c.prefix, "C-a");
         assert_eq!(c.history.days, 7);
         assert!(c.history.encrypt);

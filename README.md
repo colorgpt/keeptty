@@ -38,7 +38,9 @@ cargo install --git https://github.com/colorgpt/keeptty --locked
 keeptty                      # start or attach to your session
 ```
 
-Then use the tmux keys after `Ctrl-b`: `%` and `"` split, arrows move, `c` new window, `n`/`p` next/previous, `z` zoom, `x` close, `[` scroll, `d` detach. `Ctrl-b ?` lists everything.
+Then use tmux's keys after `Ctrl-b`: `%` and `"` split, arrows move, `c` new window, `w` list every window, `z` zoom, `x` close, `[` scroll, `d` detach. `Ctrl-b ?` lists everything.
+
+All of tmux's default keys work. Five do something else, because agents need them more (`Space`, `/`, `t`, `r`, `-`); `tmux_keys = true` in the settings gives them back.
 
 New to this? The [tutorial](https://www.colorgpt.io/keeptty/tutorial) is eight short lessons you play in the browser, with nothing to install.
 
@@ -113,6 +115,8 @@ cargo test
 cargo build --release
 cd e2e && npm install && cd ..
 node e2e/e2e.mjs          # core: attach, split, kill -9 and restore, agent states (fake Claude)
+node e2e/keys.mjs         # the window list, help, prompts, menus, settings
+node e2e/tmux-keys.mjs    # every key after Ctrl-b, compared with tmux 3.4
 node e2e/history.mjs      # archive, search, time travel, export
 node e2e/undo.mjs         # undo: rm -rf, choosing files, two agents, a crash in mid-turn
 node e2e/team.mjs         # Claude agent team calls through the tmux shim (fake lead)

@@ -1,5 +1,33 @@
 # Changes
 
+## 0.3.0 (2026-12-26)
+
+**tmux's keys, all of them.**
+
+- **`Ctrl-b w` lists every window of every session,** with what its agent is doing: working, done, or waiting for you, and its question. Up and down move, `Enter` goes there, typing narrows the list, and the chosen window shows underneath. It opens even if you still hold `Ctrl`.
+- **`Ctrl-b s` lists the sessions.** Before, it went to the next one; that's `Ctrl-b )` now, as in tmux.
+- Every other default key of tmux 3.4 works too: rename (`,` `$`), the last window and pane (`l` `;`), layouts (`Alt-1` to `Alt-5`), resize (`Ctrl` or `Alt` with the arrows), swap and rotate (`{` `}` `Ctrl-o`), move a pane to its own window (`!`), pane numbers (`q`), paste (`]` `=`), find (`f`), menus (`<` `>`), suspend (`Ctrl-z`) and more. `Ctrl-b ?` lists them.
+- `Ctrl-b :` runs tmux commands, with `Tab` to complete them.
+- `Space`, `/`, `t`, `r` and `-` keep keeptty's meaning: the waiting agent, search, time travel, run again and split. `tmux_keys = true` in the settings gives them tmux's; keeptty's own then stay on `g`, `F`, `T` and `R`.
+- Before it closes a pane or a window, keeptty says what still runs in it.
+- `Ctrl-b C`, or `keeptty config edit`, opens your settings, points out mistakes and applies them.
+- `[bind]` in the settings takes tmux's commands and any key (`C-Up`, `M-1`). `""` makes a key do nothing.
+
+**Fixed**
+
+- **A pane or session that a program opened from a Keyless pane with tmux's `split-window` or `new-session` wasn't Keyless.** That is how Claude opens its team's teammates. Such a pane saw your real keys if your shell sets them. It is Keyless now, like panes you split yourself.
+- `keeptty config` in a pane used the default settings file even if keeptty was started with `KEEPTTY_CONFIG`.
+- `break-pane` in a session with only one pane closed the session.
+
+**Update**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/colorgpt/keeptty/main/install.sh | sh
+keeptty upgrade
+```
+
+Your sessions and agents keep running. A pane that is already open keeps its Keyless state, so close and reopen the teammates' panes if you use Keyless.
+
 ## 0.2.1 (2026-12-26)
 
 Found by testing undo with real Claude Code sessions.

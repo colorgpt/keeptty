@@ -9,7 +9,7 @@ Thanks for helping. A few things make pull requests easy to take:
   cargo build --release
   cargo test --release
   cd e2e && npm install && cd ..
-  node e2e/e2e.mjs        # plus the suite closest to your change: history, undo, team, keyless, m6
+  node e2e/e2e.mjs        # plus the suite closest to your change: keys, tmux-keys, history, undo, team, keyless, m6
   ```
 
   The end-to-end tests run keeptty in a temporary HOME with its own server. They never touch your own sessions, make no API calls, and need `zsh` installed.

@@ -65,6 +65,16 @@ fn tty_size() -> (u16, u16) {
     }
 }
 
+/// This terminal's name ("ttys003"), for the list of terminals attached.
+fn tty_name() -> String {
+    let mut buf = [0 as libc::c_char; 128];
+    if unsafe { libc::ttyname_r(0, buf.as_mut_ptr(), buf.len()) } != 0 {
+        return String::new();
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().to_string();
+    name.strip_prefix("/dev/").unwrap_or(&name).to_string()
+}
+
 struct RawMode(libc::termios);
 
 impl RawMode {
@@ -138,6 +148,34 @@ impl Link {
 const INIT: &[u8] = b"\x1b[?1049h\x1b[H\x1b[2J\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b]10;?\x07\x1b]11;?\x07";
 const RESET: &[u8] = b"\x1b[?2026l\x1b[=0;1u\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b[?7h\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l";
 
+/// Sets the terminal up for keeptty's screen.
+fn init(out: &mut impl Write) -> std::io::Result<()> {
+    if crate::config::get().mouse {
+        out.write_all(INIT)?;
+    } else {
+        // mouse = false in config.toml: your terminal keeps the mouse (its own selection).
+        out.write_all(&String::from_utf8_lossy(INIT).replace("\x1b[?1000h\x1b[?1002h\x1b[?1006h", "").into_bytes())?;
+    }
+    out.flush()
+}
+
+/// `Ctrl-b C-z`: puts the terminal back and stops this process, like any program on Ctrl-z.
+/// Returns when the shell brings it back (`fg`).
+fn suspend(out: &mut impl Write, orig: &libc::termios) -> Result<()> {
+    out.write_all(RESET)?;
+    out.flush()?;
+    unsafe {
+        libc::tcsetattr(0, libc::TCSANOW, orig);
+        libc::signal(libc::SIGTSTP, libc::SIG_DFL);
+        libc::kill(libc::getpid(), libc::SIGTSTP);
+    }
+    // The signal may take a moment to stop every thread; `fg` continues here.
+    std::thread::sleep(Duration::from_millis(50));
+    std::mem::forget(RawMode::enter()?);
+    init(out)?;
+    Ok(())
+}
+
 pub fn attach(args: &[String]) -> Result<i32> {
     if std::env::var_os("KEEPTTY_PANE").is_some() && std::env::var_os("KEEPTTY_NESTED").is_none() {
         eprintln!("keeptty: you're already inside a keeptty pane. Detach first (Ctrl-b d), or set KEEPTTY_NESTED=1.");
@@ -153,7 +191,10 @@ pub fn attach(args: &[String]) -> Result<i32> {
     let session = crate::server::opt(args, "-t");
     let (cols, rows) = tty_size();
     let link = Arc::new(Mutex::new(Link { sock: sock.try_clone()?, held: None }));
-    let mut hello = json!({ "op": "attach", "version": proto::VERSION, "cols": cols, "rows": rows, "session": session, "cwd": cwd() });
+    let mut hello = json!({
+        "op": "attach", "version": proto::VERSION, "cols": cols, "rows": rows, "session": session, "cwd": cwd(),
+        "suspend": pane.is_none(), "tty": tty_name(),
+    });
     if let Some(pane) = &pane {
         hello["passthrough"] = json!(if pane.starts_with('%') { pane.clone() } else { format!("%{pane}") });
     }
@@ -161,15 +202,10 @@ pub fn attach(args: &[String]) -> Result<i32> {
 
     let raw = RawMode::enter()?;
     let mut out = std::io::stdout();
-    if pane.is_some() {
-        // The pane draws everything; nothing to set up.
-    } else if crate::config::get().mouse {
-        out.write_all(INIT)?;
-    } else {
-        // mouse = false in config.toml: your terminal keeps the mouse (its own selection).
-        out.write_all(&String::from_utf8_lossy(INIT).replace("\x1b[?1000h\x1b[?1002h\x1b[?1006h", "").into_bytes())?;
+    // With `-p` the pane draws everything; nothing to set up.
+    if pane.is_none() {
+        init(&mut out)?;
     }
-    out.flush()?;
 
     // Keyboard and mouse -> daemon.
     {
@@ -179,6 +215,7 @@ pub fn attach(args: &[String]) -> Result<i32> {
             let mut stdin = std::io::stdin();
             loop {
                 match stdin.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Ok(0) | Err(_) => break,
                     Ok(n) => link.lock().unwrap().input(&buf[..n]),
                 }
@@ -231,6 +268,13 @@ pub fn attach(args: &[String]) -> Result<i32> {
                         exited = true;
                         break;
                     }
+                    if v["op"] == "suspend" {
+                        suspend(&mut out, &raw.0)?;
+                        let mut l = link.lock().unwrap();
+                        let (cols, rows) = tty_size();
+                        let _ = l.json(&json!({ "op": "resize", "cols": cols, "rows": rows }));
+                        let _ = l.json(&json!({ "op": "resume" }));
+                    }
                     if v["op"] == "reconnect" {
                         link.lock().unwrap().hold();
                         upgrading = Some((Instant::now(), v));
@@ -249,7 +293,10 @@ pub fn attach(args: &[String]) -> Result<i32> {
         l.sock = w;
         l.held.get_or_insert_default();
         let (cols, rows) = tty_size();
-        let mut msg = json!({ "op": "attach", "version": proto::VERSION, "cols": cols, "rows": rows, "session": v["session"], "cwd": cwd() });
+        let mut msg = json!({
+            "op": "attach", "version": proto::VERSION, "cols": cols, "rows": rows, "session": v["session"], "cwd": cwd(),
+            "suspend": pane.is_none(), "tty": tty_name(),
+        });
         if let Some(pane) = v["pane"].as_str() {
             msg["passthrough"] = json!(pane);
             msg["screen_only"] = json!(true); // the scrollback is already on this terminal

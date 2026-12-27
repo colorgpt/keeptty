@@ -4,14 +4,32 @@
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 
-use crate::layout::{neighbor, Dir, Rect};
+use crate::layout::{Dir, Rect};
 use crate::render::Sel;
-use crate::server::{copy_to_clipboard, Confirm, Server};
+use crate::server::Server;
+
+/// A key held with an arrow.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum Hold {
+    Ctrl,
+    Alt,
+    Shift,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum Way {
+    Up,
+    Down,
+    Left,
+    Right,
+}
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Key {
     Char(char),
     Ctrl(char),
+    Alt(char),
+    With(Hold, Way),
     Up,
     Down,
     Left,
@@ -24,7 +42,11 @@ pub enum Key {
     Esc,
     Tab,
     Backspace,
+    Delete,
     Other,
+    /// A key let go, or Shift, Ctrl or Alt by itself (terminals report them to programs that
+    /// ask). keeptty itself never acts on these.
+    Release,
 }
 
 fn utf8_len(b: u8) -> usize {
@@ -94,7 +116,10 @@ pub fn key_of(t: &[u8]) -> Key {
         b"\x1b[6~" => Key::PgDn,
         b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" => Key::Home,
         b"\x1b[F" | b"\x1bOF" | b"\x1b[4~" => Key::End,
+        b"\x1b[3~" => Key::Delete,
+        [0x1b, c] if (0x20..0x7f).contains(c) => Key::Alt(*c as char),
         _ if t.len() > 3 && t.starts_with(b"\x1b[") && t.ends_with(b"u") => kitty_key(&t[2..t.len() - 1]),
+        _ if t.len() > 4 && t.starts_with(b"\x1b[") => held_key(&t[2..]),
         _ => match std::str::from_utf8(t) {
             Ok(s) if s.chars().count() == 1 => Key::Char(s.chars().next().unwrap()),
             _ => Key::Other,
@@ -102,31 +127,71 @@ pub fn key_of(t: &[u8]) -> Key {
     }
 }
 
-/// Keys in the kitty keyboard protocol: `CSI code[:alt] ; mods[:event] u`.
+/// `mods[:event]` of a key report: which keys were held (Shift 1, Alt 2, Ctrl 4; Caps Lock
+/// and Num Lock don't count), and whether this is the key coming up.
+fn held(s: Option<&str>) -> (u32, bool) {
+    let mut it = s.unwrap_or("").split(':').map(|x| x.parse::<u32>().ok());
+    let mods = it.next().flatten().unwrap_or(1).saturating_sub(1) & 0x3f;
+    (mods, it.next().flatten() == Some(3))
+}
+
+/// Arrows and the like with something held, or let go: `CSI 1 ; mods[:event] A`, `CSI 3 ; mods ~`.
+fn held_key(body: &[u8]) -> Key {
+    let s = String::from_utf8_lossy(&body[..body.len() - 1]);
+    let Some((num, rest)) = s.split_once(';') else { return Key::Other };
+    let (mods, up) = held(Some(rest));
+    if up {
+        return Key::Release;
+    }
+    let way = match (body[body.len() - 1], num) {
+        (b'A', "1") => (Key::Up, Some(Way::Up)),
+        (b'B', "1") => (Key::Down, Some(Way::Down)),
+        (b'C', "1") => (Key::Right, Some(Way::Right)),
+        (b'D', "1") => (Key::Left, Some(Way::Left)),
+        (b'H', "1") => (Key::Home, None),
+        (b'F', "1") => (Key::End, None),
+        (b'~', "3") => (Key::Delete, None),
+        (b'~', "5") => (Key::PgUp, None),
+        (b'~', "6") => (Key::PgDn, None),
+        _ => return Key::Other,
+    };
+    match (mods, way) {
+        (0, (k, _)) => k,
+        (4, (_, Some(w))) => Key::With(Hold::Ctrl, w),
+        (2, (_, Some(w))) => Key::With(Hold::Alt, w),
+        (1, (_, Some(w))) => Key::With(Hold::Shift, w),
+        _ => Key::Other,
+    }
+}
+
+/// Keys in the kitty keyboard protocol: `CSI code[:shifted] ; mods[:event] [; text] u`.
 fn kitty_key(body: &[u8]) -> Key {
     let s = String::from_utf8_lossy(body);
     let mut parts = s.split(';');
-    let code: u32 = parts.next().and_then(|c| c.split(':').next()).and_then(|c| c.parse().ok()).unwrap_or(0);
-    let (mods, event) = match parts.next() {
-        Some(m) => {
-            let mut it = m.split(':');
-            (it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(1), it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(1))
-        }
-        None => (1, 1),
-    };
-    if event == 3 {
-        return Key::Other; // key release
+    let mut codes = parts.next().unwrap_or("").split(':').map(|c| c.parse::<u32>().ok());
+    let code = codes.next().flatten().unwrap_or(0);
+    let shifted = codes.next().flatten();
+    let (m, up) = held(parts.next());
+    let text = parts.next().and_then(|t| t.split(':').next()).and_then(|t| t.parse::<u32>().ok());
+    // Shift, Ctrl, Alt, Caps Lock and so on by themselves.
+    if up || matches!(code, 57358 | 57360 | 57441..=57454) {
+        return Key::Release;
     }
-    let m = mods.saturating_sub(1);
-    let ctrl = m & 4 != 0;
-    let alt = m & 2 != 0;
+    let (shift, alt, ctrl) = (m & 1 != 0, m & 2 != 0, m & 4 != 0);
+    // What the key types: its text if the terminal says so, else the letter with Shift.
+    let typed = || {
+        let c = char::from_u32(text.or(shifted.filter(|_| shift)).unwrap_or(code)).filter(|c| !c.is_control())?;
+        Some(if shift && text.is_none() && shifted.is_none() { c.to_uppercase().next().unwrap_or(c) } else { c })
+    };
     match code {
-        13 if m == 0 => Key::Enter,
+        13 | 57414 if m == 0 => Key::Enter,
         27 if m == 0 => Key::Esc,
         9 if m == 0 => Key::Tab,
         127 if m == 0 => Key::Backspace,
         c if ctrl && !alt && (97..=122).contains(&c) => Key::Ctrl(c as u8 as char),
-        c if m & !1 == 0 && c >= 32 => char::from_u32(c).map(Key::Char).unwrap_or(Key::Other),
+        32 if ctrl && !alt => Key::Ctrl('`'),
+        32.. if alt && m & !3 == 0 => typed().map(Key::Alt).unwrap_or(Key::Other),
+        32..=57343 if m & !1 == 0 => typed().map(Key::Char).unwrap_or(Key::Other),
         _ => Key::Other,
     }
 }
@@ -163,7 +228,7 @@ pub fn legacy_key(t: &[u8]) -> Option<Vec<u8>> {
     };
     Some(match code {
         13 if shift || ctrl || alt => b"\x1b\r".to_vec(),
-        13 => b"\r".to_vec(),
+        13 | 57414 => b"\r".to_vec(), // 57414: Enter on the number pad
         27 => esc(vec![0x1b]),
         9 if shift => b"\x1b[Z".to_vec(),
         9 => esc(vec![b'\t']),
@@ -257,27 +322,45 @@ impl Server {
         }
     }
 
-    fn active_pane(&self, cid: u32) -> Option<u32> {
+    pub fn active_pane(&self, cid: u32) -> Option<u32> {
         let c = self.clients.get(&cid)?;
         let s = self.sessions.iter().find(|s| s.name == c.session)?;
         Some(s.windows[s.active].active)
     }
 
-    fn session_index(&self, cid: u32) -> Option<usize> {
+    pub fn session_index(&self, cid: u32) -> Option<usize> {
         let c = self.clients.get(&cid)?;
         self.sessions.iter().position(|s| s.name == c.session)
     }
 
     fn paste_bytes(&mut self, cid: u32, data: &[u8]) {
+        if self.clients.get(&cid).is_some_and(|c| c.own_paste) {
+            return self.own_paste(cid, &String::from_utf8_lossy(data));
+        }
         if let Some(p) = self.active_pane(cid).and_then(|id| self.panes.get_mut(&id)) {
             p.undo.typed = true;
             p.write(data);
         }
     }
 
+    /// Pasted into a prompt, a list or a box of keeptty's own: never to the pane behind it.
+    fn own_paste(&mut self, cid: u32, text: &str) {
+        self.dirty_render = true;
+        let Some(c) = self.clients.get_mut(&cid) else { return };
+        if let Some(pr) = c.prompt.as_mut() {
+            let line = text.lines().map(str::trim_end).collect::<Vec<_>>().join(" ");
+            line.chars().filter(|c| !c.is_control()).take(4000).for_each(|ch| pr.insert(ch));
+        } else {
+            self.over_paste(cid, text);
+        }
+    }
+
     fn paste_end(&mut self, cid: u32) {
         if let Some(c) = self.clients.get_mut(&cid) {
             c.paste = false;
+            if std::mem::take(&mut c.own_paste) {
+                return;
+            }
         }
         if let Some(p) = self.active_pane(cid).and_then(|id| self.panes.get(&id)) {
             if p.term.mode().contains(TermMode::BRACKETED_PASTE) {
@@ -304,6 +387,11 @@ impl Server {
         if tok == b"\x1b[200~" {
             if let Some(c) = self.clients.get_mut(&cid) {
                 c.paste = true;
+                c.prefix = false;
+                c.own_paste = c.busy();
+                if c.own_paste {
+                    return;
+                }
             }
             if let Some(p) = self.active_pane(cid).and_then(|id| self.panes.get(&id)) {
                 if p.term.mode().contains(TermMode::BRACKETED_PASTE) {
@@ -322,39 +410,55 @@ impl Server {
         }
         let key = key_of(tok);
         let c = self.clients.get_mut(&cid).unwrap();
-        if c.prompt.is_some() {
-            self.prompt_key(cid, key);
+        let prefix = key == key_of(&[crate::config::prefix_byte()]);
+        if key == Key::Release && c.busy() {
             return;
         }
-        if c.results.is_some() && !c.prefix {
-            self.results_key(cid, key);
-            return;
-        }
-        if c.undo.is_some() && !c.prefix {
-            self.undo_key(cid, key);
-            return;
-        }
-        if let Some(conf) = c.confirm.take() {
+        if let Some(q) = c.confirm.take() {
             self.dirty_render = true;
-            if key == Key::Char('y') || key == Key::Char('Y') {
-                match conf {
-                    Confirm::KillPane(id) => self.close_pane(id),
+            if matches!(key, Key::Char('y' | 'Y')) {
+                if let Err(e) = self.tmux_for(cid, &q.cmd) {
+                    self.flash_to(cid, e);
                 }
             }
             return;
         }
+        if c.prompt.is_some() {
+            return self.prompt_key(cid, key);
+        }
         if c.prefix {
             c.prefix = false;
-            self.dirty_render = true;
-            self.prefix_command(cid, key, tok);
-            return;
+            // The command shows its own list, menu or text, or something behind them.
+            c.over = None;
+            return self.prefix_command(cid, key, tok);
         }
-        if key == key_of(&[crate::config::prefix_byte()]) {
+        if let Some(t) = c.repeat.filter(|_| key != Key::Release) {
+            // After an arrow: another one works without the prefix for half a second.
+            c.repeat = None;
+            if t.elapsed() < self.option_ms("repeat-time") && crate::binds::find(key).is_some_and(|b| b.2) {
+                return self.prefix_command(cid, key, tok);
+            }
+        }
+        let c = self.clients.get_mut(&cid).unwrap();
+        if prefix && c.results.is_none() && c.undo.is_none() {
             c.prefix = true;
             self.dirty_render = true;
             return;
         }
+        if c.over.is_some() && self.over_key(cid, key) {
+            return;
+        }
+        let c = self.clients.get_mut(&cid).unwrap();
+        if c.results.is_some() {
+            return self.results_key(cid, key);
+        }
+        if c.undo.is_some() {
+            return self.undo_key(cid, key);
+        }
         let Some(id) = self.active_pane(cid) else { return };
+        if key == Key::Release && self.panes.get(&id).is_some_and(|p| p.travel.is_some() || p.scroll_mode || p.offset() > 0) {
+            return;
+        }
         if self.panes.get(&id).is_some_and(|p| p.travel.is_some()) {
             self.travel_key(cid, id, key);
             return;
@@ -445,155 +549,6 @@ impl Server {
         true
     }
 
-    fn prefix_command(&mut self, cid: u32, key: Key, tok: &[u8]) {
-        let Some(id) = self.active_pane(cid) else { return };
-        let Some(si) = self.session_index(cid) else { return };
-        let flash = |srv: &mut Server, s: String| {
-            if let Some(c) = srv.clients.get_mut(&cid) {
-                c.flash(s);
-            }
-        };
-        // Keys bound in config.toml come first.
-        let byte = match key {
-            Key::Char(c) if c.is_ascii() => Some(c as u8),
-            Key::Ctrl(c) if c.is_ascii_lowercase() => Some(c as u8 & 0x1f),
-            _ => None,
-        };
-        let cfg = crate::config::get();
-        if let Some(cmd) = byte.and_then(|b| cfg.bind.iter().find(|(k, _)| crate::config::parse_key(k) == Some(b)).map(|(_, v)| v.clone())) {
-            let args: Vec<String> = crate::config::split_words(&cmd.replace("{pane}", &format!("%{id}")));
-            let v = serde_json::json!({ "args": args, "pane": format!("%{id}"), "cwd": self.pane_cwd(id) });
-            let (code, out) = self.command(&v);
-            let out = out.trim().to_string();
-            if code != 0 || !out.is_empty() {
-                flash(self, if out.is_empty() { format!("`{cmd}` failed") } else { out.lines().next().unwrap_or("").to_string() });
-            }
-            self.dirty_render = true;
-            return;
-        }
-        let prefix = key_of(&[crate::config::prefix_byte()]);
-        match key {
-            Key::Char('%') | Key::Char('|') => {
-                if let Err(e) = self.split(id, Dir::H, None, None) {
-                    flash(self, format!("split failed: {e}"));
-                }
-            }
-            Key::Char('"') | Key::Char('-') => {
-                if let Err(e) = self.split(id, Dir::V, None, None) {
-                    flash(self, format!("split failed: {e}"));
-                }
-            }
-            Key::Char('o') => {
-                let w = &self.sessions[si].windows[self.sessions[si].active];
-                let leaves = w.layout.leaves();
-                let i = leaves.iter().position(|&l| l == id).unwrap_or(0);
-                let next = leaves[(i + 1) % leaves.len()];
-                self.focus_pane(next);
-            }
-            Key::Up | Key::Down | Key::Left | Key::Right => {
-                let s = &self.sessions[si];
-                let w = &s.windows[s.active];
-                let rects = Server::window_rects(w, Rect { x: 0, y: 0, w: s.cols, h: s.rows });
-                let (dx, dy) = match key {
-                    Key::Up => (0, -1),
-                    Key::Down => (0, 1),
-                    Key::Left => (-1, 0),
-                    _ => (1, 0),
-                };
-                if let Some(n) = neighbor(&rects, id, dx, dy) {
-                    self.focus_pane(n);
-                }
-            }
-            Key::Char('c') => {
-                let cwd = self.pane_cwd(id);
-                if let Err(e) = self.new_window(si, &cwd, None) {
-                    flash(self, format!("new window failed: {e}"));
-                }
-            }
-            Key::Char('n') | Key::Char('p') => {
-                let s = &mut self.sessions[si];
-                let n = s.windows.len();
-                s.active = if key == Key::Char('n') { (s.active + 1) % n } else { (s.active + n - 1) % n };
-                self.relayout(si);
-                self.mark_visible_seen();
-            }
-            Key::Char(d) if d.is_ascii_digit() => {
-                let i = d as usize - '0' as usize;
-                if i < self.sessions[si].windows.len() {
-                    self.sessions[si].active = i;
-                    self.relayout(si);
-                    self.mark_visible_seen();
-                }
-            }
-            Key::Char('z') => {
-                let s = &mut self.sessions[si];
-                let w = &mut s.windows[s.active];
-                if w.layout.leaves().len() > 1 {
-                    w.zoomed = !w.zoomed;
-                    self.relayout(si);
-                }
-            }
-            Key::Char('x') => {
-                if let Some(c) = self.clients.get_mut(&cid) {
-                    c.confirm = Some(Confirm::KillPane(id));
-                }
-            }
-            Key::Char('d') => self.detach(cid, "detached"),
-            Key::Char('[') | Key::PgUp => {
-                if let Some(p) = self.panes.get_mut(&id) {
-                    p.scroll_mode = true;
-                    if key == Key::PgUp {
-                        let page = p.rows as i32 - 2;
-                        p.scroll(page);
-                    }
-                }
-            }
-            Key::Char(' ') => self.inbox_jump(cid),
-            Key::Char('/') => self.open_prompt(cid, crate::server::PromptKind::Search),
-            Key::Char('t') => self.open_travel(cid, id),
-            Key::Char('u') => self.open_undo(cid, id),
-            Key::Char('r') => {
-                if let Some(p) = self.panes.get_mut(&id) {
-                    match p.rerun.take() {
-                        Some(cmd) => p.write(format!("{cmd}\r").as_bytes()),
-                        None => flash(self, "nothing to run again in this pane".into()),
-                    }
-                }
-            }
-            Key::Char('y') => self.copy_last_answer(cid, id),
-            Key::Char('S') => self.toggle_share(cid, id),
-            Key::Char('s') => {
-                if self.sessions.len() > 1 {
-                    let next = self.sessions[(si + 1) % self.sessions.len()].name.clone();
-                    let (cols, rows) = self.clients.get(&cid).map(|c| (c.cols, c.rows)).unwrap_or((80, 24));
-                    if let Some(c) = self.clients.get_mut(&cid) {
-                        c.session = next.clone();
-                        c.prev = None;
-                        c.flash(format!("session {next}"));
-                    }
-                    self.size_session(&next, cols, rows - 1);
-                }
-            }
-            k if k == prefix => {
-                if let Some(p) = self.panes.get(&id) {
-                    let kitty = (p.term.mode().bits() >> 18) & 0x1f;
-                    let pb = [crate::config::prefix_byte()];
-                    p.write(if kitty == 0 { &pb } else { tok });
-                }
-            }
-            Key::Char('?') => flash(
-                self,
-                "% split │ · \" split ─ · arrows/o move · z zoom · x close · c new window · n p 0-9 windows · [ scroll · Space next agent waiting · y copy Claude's answer · / search everything · t time travel · u undo what an agent changed · r rerun · s session · S share with agents · d detach".into(),
-            ),
-            Key::Esc | Key::Other => {}
-            _ => {
-                let p = crate::config::prefix_name();
-                flash(self, format!("unknown key after {p} ({p} ? for help)"))
-            }
-        }
-        self.dirty_render = true;
-    }
-
     /// `Ctrl-b Space`: go to the agent that has waited longest for you.
     pub fn inbox_jump(&mut self, cid: u32) {
         let ids = self.inbox();
@@ -629,7 +584,7 @@ impl Server {
 
     /// `Ctrl-b y`: copy Claude's last answer as clean text, straight from its transcript
     /// (no hard line breaks or indentation from the screen).
-    fn copy_last_answer(&mut self, cid: u32, id: u32) {
+    pub fn copy_last_answer(&mut self, cid: u32, id: u32) {
         let found = self.panes.get(&id).and_then(|p| p.agent.as_ref()).and_then(|a| {
             if a.kind != "claude" {
                 return None;
@@ -645,7 +600,7 @@ impl Server {
         });
         let msg = match found {
             Some(t) => {
-                copy_to_clipboard(&self.clients, &t);
+                self.copied(&t);
                 format!("copied Claude's last answer ({} chars)", t.chars().count())
             }
             None => "no Claude answer found for this pane".into(),
@@ -667,6 +622,12 @@ impl Server {
         let shift = m.b & 4 != 0;
         let left_press = m.press && !motion && !wheel && button == 0;
 
+        if self.clients[&cid].over.is_some() {
+            let up_down = (wheel && button < 2).then_some(button == 0);
+            if !(up_down.is_some() || left_press) || self.over_mouse(cid, m.x, m.y, up_down) {
+                return;
+            }
+        }
         if self.clients[&cid].undo.is_some() {
             if wheel && button < 2 {
                 for _ in 0..3 {
@@ -722,7 +683,7 @@ impl Server {
                 match text {
                     Some(t) if !t.is_empty() => {
                         let n = t.chars().count();
-                        copy_to_clipboard(&self.clients, &t);
+                        self.copied(&t);
                         self.clients.get_mut(&cid).unwrap().flash(format!("copied {n} chars"));
                     }
                     _ => p.sel = None,
@@ -870,7 +831,25 @@ mod tests {
     fn keys() {
         assert_eq!(key_of(b"\x02"), Key::Ctrl('b'));
         assert_eq!(key_of(b"\x1b[98;5u"), Key::Ctrl('b'));
-        assert_eq!(key_of(b"\x1b[98;5:3u"), Key::Other);
+        assert_eq!(key_of(b"\x1b[98;5:3u"), Key::Release);
+        assert_eq!(key_of(b"\x1b[98;69u"), Key::Ctrl('b'), "Caps Lock is on");
+        assert_eq!(key_of(b"\x1b[57442;5u"), Key::Release, "Ctrl by itself");
+        assert_eq!(key_of(b"\x1b[1;5A"), Key::With(Hold::Ctrl, Way::Up));
+        assert_eq!(key_of(b"\x1b[1;3D"), Key::With(Hold::Alt, Way::Left));
+        assert_eq!(key_of(b"\x1b[1;2C"), Key::With(Hold::Shift, Way::Right));
+        assert_eq!(key_of(b"\x1b[1;1:2B"), Key::Down, "held down");
+        assert_eq!(key_of(b"\x1b[1;1:3B"), Key::Release);
+        assert_eq!(key_of(b"\x1b[1;5:3B"), Key::Release);
+        assert_eq!(key_of(b"\x1b[3~"), Key::Delete);
+        assert_eq!(key_of(b"\x1b[3;5~"), Key::Other);
+        assert_eq!(key_of(b"\x1b1"), Key::Alt('1'));
+        assert_eq!(key_of(b"\x1b[49;3u"), Key::Alt('1'));
+        assert_eq!(key_of(b"\x1b[53:37;2u"), Key::Char('%'), "Shift+5");
+        assert_eq!(key_of(b"\x1b[53;2;37u"), Key::Char('%'), "Shift+5, with its text");
+        assert_eq!(key_of(b"\x1b[119;2u"), Key::Char('W'));
+        assert_eq!(key_of(b"\x1b[57414u"), Key::Enter);
+        assert_eq!(legacy_key(b"\x1b[57414u"), Some(b"\r".to_vec()));
+        assert_eq!(legacy_key(b"\x1b[1;5A"), None);
         assert_eq!(key_of(b"%"), Key::Char('%'));
         assert_eq!(key_of(b"\x1b[5~"), Key::PgUp);
         assert_eq!(token_len(b"\x1b[<64;10;5Mabc"), Some(11));
