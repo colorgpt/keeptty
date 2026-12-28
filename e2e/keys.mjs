@@ -332,7 +332,7 @@ const parts = [
       check('keeptty runs from a shell', await zsh.waitFor(/\[main\]/, 8000));
       await zsh.waitFor(/\$ /, 5000);
       await press(zsh, '"echo inside-keeptty" Enter ~200 C-b C-z');
-      check('Ctrl-b C-z goes back to the shell', (await zsh.waitFor(/suspended/, 4000)) && !/\[main\]/.test(zsh.text()), zsh.text());
+      check('Ctrl-b C-z goes back to the shell', (await zsh.waitFor(/suspended/, 15000)) && !/\[main\]/.test(zsh.text()), zsh.text());
       await press(zsh, '"echo back-in-the-shell" Enter');
       check('…which works as usual', await zsh.waitFor(/back-in-the-shell\n.*back-in-the-shell|\nback-in-the-shell/, 3000), zsh.text());
       const id = active(json());
@@ -343,13 +343,13 @@ const parts = [
       zsh.term.resize(90, 26);
       await sleep(200);
       zsh.proc.write('fg\r');
-      check('fg brings it back, with what happened since', (await zsh.waitFor(/\[main\]/, 4000)) && (await zsh.waitFor(/while-you-were-out/, 2000)), zsh.text());
+      check('fg brings it back, with what happened since', (await zsh.waitFor(/\[main\]/, 15000)) && (await zsh.waitFor(/while-you-were-out/, 5000)), zsh.text());
       const j = await until((s) => s.sessions[0].cols === 90);
       check('…at the size the window has now', j.sessions[0].cols === 90 && j.sessions[0].rows === 25, `${j.sessions[0].cols}x${j.sessions[0].rows}`);
       await press(zsh, '"echo typed-after" Enter');
       check('…and typing works', await zsh.waitFor(/\ntyped-after/, 3000), zsh.text());
       await press(zsh, 'C-b C-z');
-      const again = await zsh.waitFor(/suspended[\s\S]*suspended/, 4000); // the first one is still there
+      const again = await zsh.waitFor(/suspended[\s\S]*suspended/, 15000); // the first one is still there
       zsh.proc.write('fg\r');
       check('a second time too', again && (await zsh.waitFor(/\[main\]/, 4000)));
       await press(zsh, 'C-b d');

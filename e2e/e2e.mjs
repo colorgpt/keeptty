@@ -195,12 +195,14 @@ try {
   // ---- kitty keyboard keys are translated for programs that didn't ask for them ----
   keeptty('select', '-t', `%${p3}`);
   keeptty('send', '-t', `%${p3}`, 'cat -v', 'Enter');
-  await sleep(500);
+  await waitState((s) => s.panes[p3].fg); // a slow computer needs a while to start it
   type(w, 'x\x1b[13;2u'); // what Ghostty/kitty send for "x", Shift+Enter
-  await sleep(400);
+  let kitty = '';
+  for (let i = 0; i < 50 && !kitty.includes('x^['); i++) { await sleep(100); kitty = keeptty('capture', '-t', `%${p3}`); }
   type(w, '\x1b[99;5u'); // Ctrl+C, kitty style
   s = await waitState((s) => !s.panes[p3].fg);
-  check('kitty keys reach classic programs: Shift+Enter is ESC CR, Ctrl+C interrupts', keeptty('capture', '-t', `%${p3}`).includes('x^[') && !s.panes[p3].fg);
+  const kittyOk = kitty.includes('x^[') && !s.panes[p3].fg;
+  check('kitty keys reach classic programs: Shift+Enter is ESC CR, Ctrl+C interrupts', kittyOk, kittyOk ? '' : `${JSON.stringify(kitty.slice(-80))}, still running: ${JSON.stringify(s.panes[p3].fg)}`);
 
   // ---- 8. the journal: output right before a crash survives ----
   type(w, `${CB}o`);
