@@ -75,7 +75,7 @@ Everything keeptty does, measured numbers, and its limits. The short version is 
 - **Any agent.** Claude Code reports its turns through its hooks. For agents that report nothing, keeptty goes by their output: a turn starts when you press keys and the agent starts printing.
 - **It doesn't overwrite newer work.** A file that changed again after the turn stays as it is, and undo says so (`--all` includes it). With two agents in one folder, a file that may be the other agent's isn't picked for you. Undo checks its copies before it touches anything, and an undo can itself be undone.
 - **What changes between turns is a step of its own,** called "in between": your own edits, or a command the agent left running in the background, which may delete files after the turn has ended. keeptty names that command. Undo never touches such a step by itself; `keeptty undo 14`, or `Enter` on it in `Ctrl-b u`, puts it back.
-- **Esc ends the turn.** When you interrupt Claude, what you change afterwards isn't counted as its work.
+- **Esc ends the turn,** and so does a "No" to a question. When you interrupt Claude, what you change afterwards isn't counted as its work.
 - **The first tool of a turn waits for the copy**, never longer than about 4 seconds. On a project of 594 files (18 MB) the first copy took 0.15 s and later ones 0.03 s. On one of 51,517 files, 18 s once and then about 1 s.
 - **Where the copies are:** in keeptty's own folder, encrypted like history, for 7 days, up to 2 GB for all projects together. `keeptty undo status` shows them, `keeptty undo forget` deletes a project's. Settings: `[undo]` with `keep`, `days`, `max_mb`, `skip`. `keeptty history off` for a pane turns its undo off too.
 

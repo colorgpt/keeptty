@@ -1357,11 +1357,20 @@ impl Server {
         }
         match event {
             "SessionStart" => a.set_state(Some(State::Idle), None),
+            // These two tools ask you something. Claude's own notice of it comes 6 seconds later.
+            "PreToolUse" if data["tool_name"] == "AskUserQuestion" => {
+                let q = data["tool_input"]["questions"][0]["question"].as_str().unwrap_or("Claude has a question");
+                a.set_state(Some(State::Blocked), Some(q.to_string()));
+            }
+            "PreToolUse" if data["tool_name"] == "ExitPlanMode" => a.set_state(Some(State::Blocked), Some("Claude's plan is ready".into())),
             "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => a.set_state(Some(State::Working), None),
             "Notification" => {
                 let m = data["message"].as_str().unwrap_or("needs your attention").to_string();
                 let st = if m.to_lowercase().contains("waiting for your input") { State::Done } else { State::Blocked };
-                if !(st == State::Done && a.state == Some(State::Done)) {
+                // Already known, with the question itself: keep that.
+                let own = |m: &str| m.starts_with("Claude needs your") || m.starts_with("Claude Code needs");
+                let known = a.state == Some(st) && (st == State::Done || a.msg.as_deref().is_some_and(|m| !own(m)));
+                if !known {
                     a.set_state(Some(st), Some(m));
                 }
             }

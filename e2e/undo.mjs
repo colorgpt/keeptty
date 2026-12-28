@@ -297,6 +297,21 @@ try {
   check('so your own edits after it aren’t the agent’s', fs.existsSync(path.join(PROJ, 'run.sh')) && fs.readFileSync(path.join(PROJ, 'README.md'), 'utf8') === 'written by me after Esc\n', r.stdout.trim().split('\n').at(-2));
   fs.writeFileSync(path.join(PROJ, 'README.md'), files['README.md']);
 
+  // "No" to a permission question: the same line in the transcript, no Esc, no hook.
+  await turn('said no', 'bash rm link');
+  type(w, 'interrupted\r');
+  check('a No to a question ends the turn too', (await waitFor(() => !u(p1).open, 4000)) && state().panes[p1].agent.state === 'idle', state().panes[p1].agent.state);
+  run(PROJ, 'undo', '-y');
+  await turn('has a question');
+  type(w, 'asks Which colour?\r');
+  await w.waitFor(/\[noticed\]/);
+  const asks = state().panes[p1].agent;
+  check('a question from Claude shows as one at once, in its own words', asks.state === 'blocked' && asks.msg === 'Which colour?', JSON.stringify([asks.state, asks.msg]));
+  type(w, 'answered\r');
+  check('and answered, it works on', await waitFor(() => state().panes[p1].agent.state === 'working'), state().panes[p1].agent.state);
+  type(w, 'done\r');
+  await waitFor(() => !u(p1).open);
+
   // ---- 6c. a live upgrade in the middle of a turn ----
   await turn('half way', 'bash rm run.sh');
   const pid = state().pid;

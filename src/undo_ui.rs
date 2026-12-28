@@ -222,7 +222,7 @@ fn interrupted(transcript: &Path, since: u64) -> bool {
         // Not a mention of it: the whole message starts with these words.
         let c = &v["message"]["content"];
         let said = c.as_str().or(c[0]["text"].as_str()).is_some_and(|t| t.starts_with("[Request interrupted by user"));
-        said && v["type"] == "user" && v["timestamp"].as_str().and_then(crate::transcripts::iso_ms).is_some_and(|t| t + 1000 >= since)
+        said && v["type"] == "user" && v["timestamp"].as_str().and_then(crate::transcripts::iso_ms).is_some_and(|t| t >= since)
     })
 }
 
@@ -230,9 +230,12 @@ impl PaneUndo {
     /// Something was typed into the pane.
     pub fn keys(&mut self, b: &[u8]) {
         self.typed = true;
-        // Esc and Ctrl-C, also as terminals with the kitty keyboard protocol send them.
-        if matches!(b, b"\x1b" | b"\x03" | b"\x1b[27u" | b"\x1b[27;1u" | b"\x1b[99;5u") {
-            self.interrupt = Some((Instant::now(), now_ms()));
+        // Esc and Ctrl-C, also as terminals with the kitty keyboard protocol send them. And
+        // Return or a number: that may be a "No" to a question, which stops Claude the same way.
+        if matches!(b, b"\x1b" | b"\x03" | b"\x1b[27u" | b"\x1b[27;1u" | b"\x1b[99;5u" | b"\r" | [b'1'..=b'9']) {
+            // Since the first such key of this turn: a later one must not hide what it did.
+            let since = self.interrupt.map_or_else(now_ms, |x| x.1);
+            self.interrupt = Some((Instant::now(), since));
         }
     }
 }
@@ -403,7 +406,7 @@ impl Server {
         }
     }
 
-    /// You interrupted Claude (Esc, Ctrl-C). It runs no hook then, so the turn would stay open
+    /// You interrupted Claude (Esc, Ctrl-C, or "No" to a question). It runs no hook then, so the turn would stay open
     /// and take in your own edits until your next prompt; its transcript says it stopped.
     pub fn undo_interrupts(&mut self) {
         let mut stopped = vec![];

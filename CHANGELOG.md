@@ -1,5 +1,10 @@
 # Changes
 
+## 0.3.1 (2026-12-27)
+
+- **After a "No" to Claude's question, the pane no longer says "working" or "needs you".** Claude sends no signal then; keeptty now reads it from the conversation, as it did after `Esc`. The undo step ends there too, so it doesn't take in what you change next.
+- **A question from Claude shows at once, with its own words.** Before, "needs you" came about 6 seconds late. (Permission questions still take those 6 seconds.)
+
 ## 0.3.0 (2026-12-26)
 
 **tmux's keys, all of them.**

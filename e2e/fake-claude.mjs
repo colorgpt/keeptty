@@ -7,7 +7,7 @@
 //   the same JSON on stdin that Claude Code sends.
 // Typing a line into it triggers events: "ask" (permission prompt), "work", "done",
 // "turn <prompt>", "bash <cmd>" and "edit <file> <text>" (a turn with tools, for undo),
-// "later <cmd>" (a tool call that stays in the background), "interrupted" (after Esc),
+// "later <cmd>" (a tool call that stays in the background), "interrupted" (after Esc or a No), "asks <question>", "answered",
 // "query" (asks the terminal what it is), "osc" (OSC 7501 status), "bg" (starts a background command like Claude's Bash tool).
 // As an agent-team lead it drives tmux exactly the way Claude Code 2.1.104's TmuxBackend
 // does (same commands, same order): "team a b c" spawns teammates, "hide %N" / "show %N" /
@@ -137,6 +137,15 @@ rl.on('line', (l) => {
     // What the real one does when you press Esc: a line in its transcript, and no hook.
     line({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] }, timestamp: new Date().toISOString() });
     console.log('[interrupted]');
+  } else if (cmd.startsWith('asks ')) {
+    // The question tool: its own hook at once, Claude's general notice seconds later.
+    hook('PreToolUse', { tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: cmd.slice(5), options: [] }] } });
+    console.log('[asked]');
+    hook('Notification', { message: 'Claude Code needs your attention' });
+    console.log('[noticed]');
+  } else if (cmd === 'answered') {
+    hook('PostToolUse', { tool_name: 'AskUserQuestion', tool_input: {} });
+    console.log('[got it]');
   } else if (cmd.startsWith('later ')) {
     // A Bash tool call with run_in_background.
     const input = { command: cmd.slice(6), run_in_background: true };
