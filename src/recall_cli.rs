@@ -56,7 +56,7 @@ fn tilde(path: &str) -> String {
 struct LivePane {
     id: u32,
     uid: String,
-    gen: u32,
+    live: Live,
     meta: Meta,
     session_id: Option<String>,
 }
@@ -83,7 +83,8 @@ fn live_panes(p: &Paths) -> Vec<LivePane> {
                 agent,
                 ..Default::default()
             };
-            out.push(LivePane { id, uid: uid.into(), gen: gen as u32, meta, session_id });
+            let live = Live::new(uid.into(), id, gen as u32, p.panes.clone());
+            out.push(LivePane { id, uid: uid.into(), live, meta, session_id });
         }
         return out;
     }
@@ -96,7 +97,8 @@ fn live_panes(p: &Paths) -> Vec<LivePane> {
         }
         let Some(gen) = newest_gen(&p.panes, id) else { continue };
         let meta = Meta { uid: sp.uid.clone(), id, cwd: sp.cwd.clone(), title: sp.title.clone(), label: sp.label.clone(), ..Default::default() };
-        out.push(LivePane { id, uid: sp.uid.clone(), gen, meta, session_id: None });
+        let live = Live::new(sp.uid.clone(), id, gen, p.panes.clone());
+        out.push(LivePane { id, uid: sp.uid.clone(), live, meta, session_id: None });
     }
     out
 }
@@ -113,8 +115,20 @@ fn newest_gen(dir: &Path, id: u32) -> Option<u32> {
         .max()
 }
 
-fn to_live(p: &Paths, l: &LivePane) -> Live {
-    Live { uid: l.uid.clone(), id: l.id, gen: l.gen, panes: p.panes.clone() }
+/// The live panes, for a command that reads their history. The newest text of `only` (or of
+/// all) is read here; when this returns, the archive has everything older.
+fn panes_with_text(p: &Paths, only: Option<&str>) -> Vec<LivePane> {
+    let live = live_panes(p);
+    for l in live.iter().filter(|l| only.is_none_or(|t| t == l.uid || t.trim_start_matches('%') == l.id.to_string())) {
+        l.live.load();
+    }
+    crate::client::settle();
+    live
+}
+
+/// `-t`, or the pane this runs in.
+fn this_pane(args: &[String]) -> Option<String> {
+    opt(args, &["-t"]).or_else(|| std::env::var("KEEPTTY_PANE").ok())
 }
 
 /// `-t %3` (a live pane, else the newest closed pane that was %3) or a history id.
@@ -128,7 +142,7 @@ fn resolve(p: &Paths, live: &[LivePane], t: Option<&str>) -> Result<(String, Opt
     };
     if let Some(n) = t.strip_prefix('%').and_then(|n| n.parse::<u32>().ok()) {
         if let Some(l) = live.iter().find(|l| l.id == n) {
-            return Ok((l.uid.clone(), Some(to_live(p, l)), l.meta.name()));
+            return Ok((l.uid.clone(), Some(l.live.clone()), l.meta.name()));
         }
         if let Some(m) = history::all_meta(&p.home).into_iter().find(|m| m.id == n) {
             return Ok((m.uid.clone(), None, format!("{} (closed)", m.name())));
@@ -136,7 +150,7 @@ fn resolve(p: &Paths, live: &[LivePane], t: Option<&str>) -> Result<(String, Opt
         bail!("no pane %{n} now or in the history");
     }
     if let Some(l) = live.iter().find(|l| l.uid == t) {
-        return Ok((l.uid.clone(), Some(to_live(p, l)), l.meta.name()));
+        return Ok((l.uid.clone(), Some(l.live.clone()), l.meta.name()));
     }
     if let Some(m) = history::all_meta(&p.home).into_iter().find(|m| m.uid == t) {
         return Ok((m.uid.clone(), None, m.name()));
@@ -176,14 +190,14 @@ fn search(args: &[String]) -> Result<i32> {
     }
     let since = when(args, &["--since"], now)?.unwrap_or(0);
     let limit: usize = opt(args, &["-n"]).and_then(|n| n.parse().ok()).unwrap_or(40);
-    let live = live_panes(&p);
+    let live = panes_with_text(&p, opt(args, &["-t"]).as_deref());
     let only = match opt(args, &["-t"]) {
         Some(t) => Some(resolve(&p, &live, Some(&t))?.0),
         None => None,
     };
     let want_panes = !flag(args, &["--convos"]);
     let want_convos = !flag(args, &["--panes"]) && only.is_none();
-    let lives: Vec<Live> = live.iter().map(|l| to_live(&p, l)).collect();
+    let lives: Vec<Live> = live.iter().map(|l| l.live.clone()).collect();
     let hits = if want_panes { history::search(&p.home, &q, only.as_deref(), since, &lives, limit) } else { vec![] };
     let convos = if want_convos { transcripts::search(&q, since.max(now.saturating_sub(30 * 86_400_000)), limit) } else { vec![] };
     let mut names: HashMap<String, (String, Option<u32>)> = live.iter().map(|l| (l.uid.clone(), (l.meta.name(), Some(l.id)))).collect();
@@ -286,11 +300,11 @@ fn list(args: &[String]) -> Result<i32> {
         println!("{out}");
         return Ok(code);
     }
-    let live = live_panes(&p);
+    let live = panes_with_text(&p, None);
     let mut rows: Vec<(u64, u64, String, String, String, u64)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for l in &live {
-        let segs = history::segments(&p.home, &l.uid, Some(&to_live(&p, l)));
+        let segs = history::segments(&p.home, &l.uid, Some(&l.live));
         let (first, last) = (segs.first().map(|s| s.start).unwrap_or(0), segs.last().map(|s| s.end).unwrap_or(0));
         let size = dir_bytes(&root.join(&l.uid));
         rows.push((last, first, format!("%{}", l.id), l.meta.name(), "live".into(), size));
@@ -348,10 +362,13 @@ fn clear(p: &Paths, args: &[String]) -> Result<i32> {
     let root = history::root(&p.home);
     let dirs: Vec<PathBuf> = match opt(args, &["-t"]) {
         Some(t) => {
-            let live = live_panes(p);
+            let live = panes_with_text(p, Some(&t));
             vec![root.join(resolve(p, &live, Some(&t))?.0)]
         }
-        None => fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.is_dir()).collect(),
+        None => {
+            crate::client::settle(); // or text on its way would arrive after this
+            fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.is_dir()).collect()
+        }
     };
     let mut bytes = 0;
     for d in &dirs {
@@ -366,7 +383,7 @@ fn clear(p: &Paths, args: &[String]) -> Result<i32> {
 fn replay(args: &[String]) -> Result<i32> {
     let p = paths::get();
     let now = now_ms();
-    let live = live_panes(&p);
+    let live = panes_with_text(&p, this_pane(args).as_deref());
     let (uid, lv, name) = resolve(&p, &live, opt(args, &["-t"]).as_deref())?;
     let Some(mut pl) = Player::open(&p.home, &uid, lv.as_ref(), name.clone()) else { bail!("no history for {name} yet") };
     if let Some(t) = when(args, &["--at"], now)? {
@@ -390,7 +407,7 @@ fn replay(args: &[String]) -> Result<i32> {
 fn export(args: &[String]) -> Result<i32> {
     let p = paths::get();
     let now = now_ms();
-    let live = live_panes(&p);
+    let live = panes_with_text(&p, this_pane(args).as_deref());
     let target = opt(args, &["-t"]);
     let (uid, lv, name) = resolve(&p, &live, target.as_deref())?;
     let from = when(args, &["--from"], now)?.unwrap_or(0);

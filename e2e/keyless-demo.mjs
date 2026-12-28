@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { startFakeApi } from './fake-api.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BIN = path.resolve(HERE, '../target/release/keeptty');
+const BIN = process.env.KEEPTTY_BIN || path.resolve(HERE, '../target/release/keeptty');
 const keep = process.argv.includes('--keep');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const b = (s) => `\x1b[1m${s}\x1b[0m`;

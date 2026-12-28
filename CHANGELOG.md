@@ -1,5 +1,11 @@
 # Changes
 
+## 0.3.2 (2026-12-28)
+
+- **A terminal app that quits can no longer take keeptty down with it.** Some programs, as they quit or update themselves, kill every process they started. The Claude app does this to its Terminal panel. keeptty's server counted as one of those processes, so every pane ended too. Now it belongs to no window, like tmux's.
+  If your server is already running when you upgrade, it stays tied to the window that started it until you detach there (`Ctrl-b d`) and run `keeptty` again. Your programs keep running.
+- **Search no longer misses text that is just being saved.** About once a minute, and right after a pane closes, its newest text moves to the archive. For a moment `keeptty search` and `Ctrl-b /` said "nothing found" for it: a few milliseconds, or up to half a second after a lot of output. Nothing was lost. `history`, `replay` and `export` had the same gap. Time travel can still open without that newest part after a lot of output; open it again to see it.
+
 ## 0.3.1 (2026-12-27)
 
 - **After a "No" to Claude's question, the pane no longer says "working" or "needs you".** Claude sends no signal then; keeptty now reads it from the conversation, as it did after `Esc`. The undo step ends there too, so it doesn't take in what you change next.

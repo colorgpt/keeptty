@@ -47,6 +47,8 @@ pub enum Msg {
     Usage(Box<crate::transcripts::Summary>),
     /// Search results for a client: query, pane history hits, conversation hits.
     Found(u32, String, Vec<crate::history::Hit>, Vec<crate::transcripts::THit>),
+    /// Tell this reader when the archive has everything that ended before now.
+    Settle(Sender<()>),
     /// Something the Keyless relay did (blocked a host, swapped or masked a key).
     Keyless(crate::relay::Event),
     /// A background job for undo finished.
@@ -322,7 +324,29 @@ pub struct Server {
     pub typed_cmds: Vec<String>,
 }
 
+/// Starts the server as nobody's child, and leaves. A program that quits and stops everything it
+/// started (the Claude app when it updates itself, an editor) goes from parent to child, and
+/// SIGKILL asks nobody. With the process in between gone, that walk ends before the server.
+/// Not a plain fork: macOS's frameworks (the Keychain) don't work in a fork without an exec.
+fn detach() -> anyhow::Result<i32> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["__daemon", "--detached"]);
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()?;
+    Ok(0)
+}
+
 pub fn run() -> anyhow::Result<i32> {
+    // `--handoff`: this process already is the server, and the parent of every running program.
+    if !std::env::args().any(|a| a == "--detached" || a == "--handoff") {
+        return detach();
+    }
     let p = paths::get();
     fs::create_dir_all(&p.panes)?;
     // After `keeptty upgrade` this process already is the server, and holds every running
@@ -607,6 +631,9 @@ impl Server {
                 self.usage = *u;
                 self.dirty_render = true;
             }
+            Msg::Settle(done) => self.archiver.then(move || {
+                let _ = done.send(());
+            }),
             Msg::Found(cid, q, hits, convos) => self.on_found(cid, q, hits, convos),
             Msg::Signal(s) => {
                 if s == libc::SIGHUP {
@@ -661,6 +688,14 @@ impl Server {
                         // From here on this server gets what is typed (see `Link` in client.rs).
                         if let Some(c) = self.clients.get(&cid) {
                             c.send_json(json!({ "op": "attached" }));
+                        }
+                    }
+                    // `keeptty search`, `history`, `replay` and `export` wait for this.
+                    "cmd" if v["args"][0] == "settle" => {
+                        if let Some(tx) = self.clients.remove(&cid).map(|c| c.tx.clone()) {
+                            self.archiver.then(move || {
+                                let _ = tx.send(proto::json(&json!({ "op": "result", "code": 0, "out": "" })));
+                            });
                         }
                     }
                     "cmd" => {

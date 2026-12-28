@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { openWindow } from './window.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BIN = path.resolve(HERE, '../target/release/keeptty');
+const BIN = process.env.KEEPTTY_BIN || path.resolve(HERE, '../target/release/keeptty');
 const OUT = path.join(HERE, 'out');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
@@ -258,6 +258,34 @@ try {
   check('history from before the restart is still searchable', after.status === 0 && /%1 shell/.test(after.stdout));
   const clr = run('history', '--clear', '-t', closedUid);
   check('`keeptty history --clear -t` deletes one pane’s history', clr.status === 0 && !fs.existsSync(path.join(histDir(), closedUid)), clr.stdout.trim());
+
+  // ---- 8. text on its way from the journal to the archive ----
+  // A lot of output makes the archive slow to write, so searches hit that moment.
+  const gapPane = Object.keys(state().panes)[0];
+  let searched = 0, missed = 0, holes = 0, moves = 0;
+  for (let round = 1; round <= 3; round++) {
+    const mark = `gap-${round}-marker`;
+    const gen = () => state().panes[gapPane].journal_gen;
+    keeptty('send', '-t', `%${gapPane}`, '-l', `seq 1 150000; echo gap-${round}"-marker"`);
+    keeptty('send', '-t', `%${gapPane}`, 'Enter');
+    await waitFor(() => keeptty('capture', '-t', `%${gapPane}`).includes(`\n${mark}`), 20000);
+    const before = gen();
+    for (const end = Date.now() + 8000; Date.now() < end && gen() === before; ) { searched++; if (run('search', mark, '--panes').status !== 0) missed++; }
+    if (gen() !== before) moves++;
+    for (let i = 0; i < 4; i++) { searched++; if (run('search', mark, '--panes').status !== 0) missed++; }
+    if (!run('replay', '-t', `%${gapPane}`).stdout.includes(mark)) holes++;
+  }
+  check('search never misses a line while it moves to the archive', moves === 3 && missed === 0 && holes === 0, `${missed} of ${searched} searches missed it, ${moves} moves`);
+  let lost = 0;
+  for (let i = 1; i <= 5; i++) {
+    const id = keeptty('split', '-t', `%${gapPane}`).match(/%(\d+)/)[1];
+    keeptty('send', '-t', `%${id}`, '-l', `seq 1 40000; echo bye-${i}"-marker"`);
+    keeptty('send', '-t', `%${id}`, 'Enter');
+    await waitFor(() => keeptty('capture', '-t', `%${id}`).includes(`\nbye-${i}-marker`), 20000);
+    keeptty('kill-pane', '-t', `%${id}`);
+    if (run('search', `bye-${i}-marker`, '--panes').status !== 0) lost++;
+  }
+  check('…nor right after its pane is closed', lost === 0, `${lost} of 5 missed`);
   w.kill();
 } catch (e) {
   check('no crash in the test itself', false, String(e?.stack || e));

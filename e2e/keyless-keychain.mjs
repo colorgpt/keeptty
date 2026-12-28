@@ -10,7 +10,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BIN = path.resolve(HERE, '../target/release/keeptty');
+const BIN = process.env.KEEPTTY_BIN || path.resolve(HERE, '../target/release/keeptty');
 const OUT = path.join(HERE, 'out');
 const NAME = 'keeptty-selftest-fake';
 const FAKE = `sk-proj-FAKEKEYCHAINTEST${Math.random().toString(36).slice(2)}${Date.now()}`;

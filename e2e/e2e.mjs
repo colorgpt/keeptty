@@ -10,6 +10,7 @@
 //  4. mouse wheel scrolls a pane's history; dragging a border resizes panes
 //  5. Ctrl-b y copies Claude's last answer from its transcript
 //  6. closing the window keeps everything running; reattach shows the same screen
+//     (and so does a terminal app that kills every process it started)
 //  7. kill -9 of the daemon, then restore: layout, folders, full scrollback with colors,
 //     Claude resumed with the same conversation id and flags, prompt not re-sent,
 //     and the background work that was lost is listed
@@ -149,6 +150,35 @@ try {
   check('closing the window keeps every pane running', Object.values(s.panes).every((p) => p.alive) && s.clients === 0);
   w = win();
   check('reattach shows the same panes', (await w.waitFor(/pane-three-here/)) && /fake claude args/.test(w.text()));
+
+  // ---- 6b. the terminal app quits and stops everything it started, from parent to child ----
+  {
+    const e2 = { ...env, KEEPTTY_HOME: path.join(T, 'tree') };
+    const k2 = (...args) => execFileSync(BIN, args, { env: e2, encoding: 'utf8', timeout: 10000 }).trim();
+    const children = (pid) => {
+      const all = execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' }).trim().split('\n').map((l) => l.trim().split(/\s+/).map(Number));
+      const go = (p) => all.filter(([, pp]) => pp === p).flatMap(([c]) => [c, ...go(c)]);
+      return go(pid);
+    };
+    // A shell with keeptty under it, as in any terminal; keeptty starts the server.
+    const open2 = () => openWindow({ cols: 100, rows: 30, env: e2, cwd: HOME, command: '/bin/sh', args: ['-c', `"${BIN}"; exit 0`] });
+    const w2 = open2();
+    await w2.waitFor(/\$ /);
+    type(w2, 'KEEP=still-here; echo ready-$KEEP\r');
+    await w2.waitFor(/ready-still-here/);
+    const server = Number(fs.readFileSync(path.join(e2.KEEPTTY_HOME, 'keepttyd.pid'), 'utf8'));
+    const tree = [w2.proc.pid, ...children(w2.proc.pid)];
+    check('the window that started the server has keeptty under it, but not the server', tree.length === 2 && !tree.includes(server), `${tree.length} processes`);
+    for (const p of tree) try { process.kill(p, 'SIGKILL'); } catch {}
+    await sleep(500);
+    const w3 = open2();
+    await w3.waitFor(/ready-still-here/);
+    type(w3, 'echo again-$KEEP\r');
+    check('a program that kills all it started, as it quits, leaves the server and its shells alone',
+      (await w3.waitFor(/again-still-here/)) && Number(fs.readFileSync(path.join(e2.KEEPTTY_HOME, 'keepttyd.pid'), 'utf8')) === server);
+    w3.kill();
+    try { k2('kill-server'); } catch {}
+  }
 
   // ---- 7. kill -9 the daemon, restore ----
   // Claude asked the terminal what it is: replayed later, that must not be answered again.

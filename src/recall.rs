@@ -2,6 +2,7 @@
 //! time travel (`Ctrl-b t`) and the usage meter (status bar and title lines).
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
@@ -151,6 +152,9 @@ impl Prompt {
     }
 }
 
+/// Time travel opens on the main loop, so it waits only this long for the archive.
+const TRAVEL_WAIT: Duration = Duration::from_millis(100);
+
 impl Server {
     /// Live panes, for readers of the history archive.
     pub fn live(&mut self) -> Vec<Live> {
@@ -161,7 +165,7 @@ impl Server {
             .filter_map(|p| {
                 let j = p.journal.as_mut()?;
                 j.sync();
-                Some(Live { uid: p.uid.clone(), id: p.id, gen: j.gen, panes: dir.clone() })
+                Some(Live::new(p.uid.clone(), p.id, j.gen, dir.clone()))
             })
             .collect()
     }
@@ -215,6 +219,12 @@ impl Server {
         }
         std::thread::spawn(move || {
             let now = now_ms();
+            for l in &live {
+                l.load();
+            }
+            let (done, archived) = crossbeam_channel::bounded(1);
+            let _ = tx.send(Msg::Settle(done));
+            let _ = archived.recv_timeout(history::SETTLE);
             let hits = history::search(&home, &q, None, 0, &live, 300);
             let convos = crate::transcripts::search(&q, now.saturating_sub(30 * 86_400_000), 200);
             let _ = tx.send(Msg::Found(cid, q, hits, convos));
@@ -421,6 +431,7 @@ impl Server {
                 };
                 let live = self.live();
                 let lv = live.iter().find(|l| l.uid == h.uid);
+                self.archiver.settle(TRAVEL_WAIT);
                 match Player::open(&self.p.home, &h.uid, lv, name) {
                     Some(mut pl) => {
                         pl.seek(h.ms);
@@ -458,6 +469,7 @@ impl Server {
         let live = self.live();
         let Some(p) = self.panes.get(&id) else { return };
         let lv = live.iter().find(|l| l.uid == p.uid);
+        self.archiver.settle(TRAVEL_WAIT);
         match Player::open(&self.p.home, &p.uid, lv, pane_meta(p, false).name()) {
             Some(mut pl) => {
                 pl.prev();

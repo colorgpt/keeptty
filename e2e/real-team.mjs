@@ -20,7 +20,7 @@ if (process.env.KEEPTTY_PAID_OK !== '1') {
   process.exit(2);
 }
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BIN = path.resolve(HERE, '../target/release/keeptty');
+const BIN = process.env.KEEPTTY_BIN || path.resolve(HERE, '../target/release/keeptty');
 const OUT = path.join(HERE, 'out');
 const CWD = path.resolve(HERE, '..');
 const LIMIT_USD = 0.8;

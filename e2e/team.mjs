@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { openWindow } from './window.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BIN = path.resolve(HERE, '../target/release/keeptty');
+const BIN = process.env.KEEPTTY_BIN || path.resolve(HERE, '../target/release/keeptty');
 const OUT = path.join(HERE, 'out');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];

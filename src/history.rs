@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{EventListener, VoidListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -222,7 +222,13 @@ pub fn extract_text(data: &[u8]) -> Vec<(u64, String)> {
 pub enum Job {
     Save(Meta, Finished),
     Meta(Meta),
+    /// Runs once every job queued before it is done.
+    Then(Box<dyn FnOnce() + Send>),
 }
+
+/// How long a reader waits for the archive. It only gets that far behind while a pane prints
+/// very fast; then a reader goes on without the newest part.
+pub const SETTLE: Duration = Duration::from_secs(3);
 
 /// Writes finished generations to the archive on its own thread, so compressing and
 /// indexing never slows the panes down.
@@ -250,6 +256,26 @@ impl Archiver {
         }
     }
 
+    /// Runs `f` once everything handed over so far is in the archive.
+    ///
+    /// When a journal ends its files are deleted, and its text is in the archive a moment
+    /// later. A reader that looked at both in between would find it in neither. So readers
+    /// load the live journals first (`Live::load`), then wait for this, then read the archive.
+    pub fn then(&self, f: impl FnOnce() + Send + 'static) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Job::Then(Box::new(f)));
+        }
+    }
+
+    /// Waits until everything handed over so far is in the archive, but not longer than `max`.
+    pub fn settle(&self, max: Duration) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.then(move || {
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(max);
+    }
+
     /// Finishes every queued job (at shutdown).
     pub fn finish(&mut self) {
         self.tx = None;
@@ -262,9 +288,13 @@ impl Archiver {
 fn worker(home: PathBuf, rx: Receiver<Job>) {
     let mut last_prune: Option<Instant> = None;
     for job in rx {
-        let r = match &job {
-            Job::Save(meta, fin) => write_segment(&home, meta, fin),
-            Job::Meta(meta) => merge_meta(&home, meta, None),
+        let r = match job {
+            Job::Save(meta, fin) => write_segment(&home, &meta, &fin),
+            Job::Meta(meta) => merge_meta(&home, &meta, None),
+            Job::Then(f) => {
+                f();
+                continue;
+            }
         };
         if let Err(e) = r {
             eprintln!("[{}] history: {e}", crate::persist::now_ms());
@@ -392,10 +422,22 @@ pub struct Live {
     pub id: u32,
     pub gen: u32,
     pub panes: PathBuf,
+    /// What `load` read.
+    pub data: std::sync::OnceLock<std::sync::Arc<Vec<u8>>>,
 }
 
 impl Live {
-    fn bytes(&self) -> Vec<u8> {
+    pub fn new(uid: String, id: u32, gen: u32, panes: PathBuf) -> Live {
+        Live { uid, id, gen, panes, data: Default::default() }
+    }
+
+    /// Reads the journal now, and keeps it. Empty if it has ended since: then its text is on
+    /// its way to the archive (see `Archiver::then`).
+    pub fn load(&self) -> std::sync::Arc<Vec<u8>> {
+        self.data.get_or_init(|| std::sync::Arc::new(self.read())).clone()
+    }
+
+    fn read(&self) -> Vec<u8> {
         let mut d = crate::crypt::open_records(&fs::read(crate::persist::key_path(&self.panes, self.id, self.gen)).unwrap_or_default());
         d.extend(crate::crypt::open_records(&fs::read(crate::persist::live_jnl_path(&self.panes, self.id, self.gen)).unwrap_or_default()));
         // Readers (search, time travel, replay) see the newest minute as the archive will.
@@ -447,11 +489,15 @@ pub fn segments(home: &Path, uid: &str, live: Option<&Live>) -> Vec<Seg> {
         .collect();
     v.sort_by_key(|s| s.start);
     if let Some(l) = live {
-        let d = l.bytes();
+        let d = l.load();
         let recs = records(&d);
         if recs.iter().any(|r| r.kind == REC_OUTPUT) {
             let (start, end) = (recs[0].ms, recs.last().unwrap().ms);
-            v.push(Seg { start, end, src: Src::Mem(std::sync::Arc::new(d)) });
+            // It may have reached the archive since it was read.
+            if !v.iter().any(|s| s.start == start) {
+                v.push(Seg { start, end, src: Src::Mem(d) });
+                v.sort_by_key(|s| s.start);
+            }
         }
     }
     v
@@ -755,7 +801,7 @@ pub fn search(home: &Path, q: &str, only: Option<&str>, since: u64, live: &[Live
         }
     }
     for l in live.iter().filter(|l| only.is_none_or(|o| o == l.uid)) {
-        for (ms, t) in extract_text(&l.bytes()) {
+        for (ms, t) in extract_text(&l.load()) {
             if ms >= since && find_ci(&t, q).is_some() {
                 hits.push(Hit { uid: l.uid.clone(), ms, text: t });
             }
@@ -971,6 +1017,40 @@ mod tests {
         assert!(texts.contains(&"line 1") && texts.contains(&"line 6"), "{texts:?}");
         assert!(t.iter().any(|(ms, l)| l == "database migration" && *ms == 5000), "{t:?}");
         assert!(!texts.contains(&"old screen"), "keyframe text is not indexed twice");
+    }
+
+    #[test]
+    fn a_reader_finds_text_that_is_moving_to_the_archive() {
+        let home = std::env::temp_dir().join(format!("keeptty-settle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let panes = home.join("panes");
+        fs::create_dir_all(&panes).unwrap();
+        let now = crate::persist::now_ms();
+        let mut size = vec![0, 80, 0, 24];
+        size.extend_from_slice(b"\x1b[H\x1b[2J");
+        let key = seg(&[(REC_KEY, now - 1000, &size)]);
+        let jnl = seg(&[(REC_OUTPUT, now, b"moving-marker\r\n")]);
+        let (kf, jf) = (crate::persist::key_path(&panes, 7, 0), crate::persist::live_jnl_path(&panes, 7, 0));
+        fs::write(&kf, &key).unwrap();
+        fs::write(&jf, &jnl).unwrap();
+        let live = || Live::new("7-1".into(), 7, 0, panes.clone());
+        let (early, late) = (live(), live());
+        early.load();
+        // The journal ends: its files go, and its text is handed to an archive that is behind.
+        let mut a = Archiver::start(home.clone());
+        a.then(|| std::thread::sleep(Duration::from_millis(150)));
+        a.save(Meta { uid: "7-1".into(), id: 7, ..Default::default() }, Finished { key, jnl });
+        fs::remove_file(&kf).unwrap();
+        fs::remove_file(&jf).unwrap();
+        late.load();
+        a.settle(Duration::from_secs(10));
+        for l in [early, late] {
+            assert_eq!(search(&home, "moving-marker", None, 0, std::slice::from_ref(&l), 10).len(), 1);
+            assert_eq!(segments(&home, "7-1", Some(&l)).len(), 1, "not twice");
+        }
+        a.finish();
+        a.settle(Duration::from_secs(10)); // answers at once, there is nothing to wait for
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

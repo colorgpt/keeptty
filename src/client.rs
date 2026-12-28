@@ -28,7 +28,10 @@ fn start_daemon(p: &Paths) -> Result<()> {
             Ok(())
         });
     }
-    cmd.spawn().context("starting the keeptty daemon")?;
+    let mut child = cmd.spawn().context("starting the keeptty daemon")?;
+    // It starts the real server and leaves (`server::detach`). Collected on a thread: a file
+    // replaced by an older keeptty since we started would stay, and be the server itself.
+    std::thread::spawn(move || child.wait());
     Ok(())
 }
 
@@ -335,6 +338,17 @@ pub fn query(args: &[&str]) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+/// Waits until everything that ended before now is in the history archive (see
+/// `history::Archiver::then`). An older server doesn't know this and answers at once.
+pub fn settle() {
+    let Ok(mut sock) = connect(&paths::get(), false) else { return };
+    let _ = sock.set_read_timeout(Some(crate::history::SETTLE));
+    let msg = json!({ "op": "cmd", "version": proto::VERSION, "args": ["settle"] });
+    if proto::write_frame(&mut sock, proto::JSON, msg.to_string().as_bytes()).is_ok() {
+        let _ = proto::read_frame(&mut sock);
+    }
 }
 
 /// Sends one JSON request and returns the daemon's (code, output).
