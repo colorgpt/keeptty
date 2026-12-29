@@ -39,6 +39,8 @@ mkdir -p "$dir"
 mv "$tmp/$name/keeptty" "$dir/keeptty"
 chmod +x "$dir/keeptty"
 echo "Installed $dir/keeptty"
+echo "Run it:                                  keeptty"
+echo "Or only undo, for Claude Code anywhere:  keeptty undo on"
 case ":$PATH:" in
   *":$dir:"*) ;;
   *) echo "Add $dir to your PATH to run it as \`keeptty\`." ;;

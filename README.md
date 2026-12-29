@@ -10,11 +10,11 @@ keeptty is a terminal multiplexer for Claude Code, Codex, Gemini CLI, aider and 
 
 - **It never loses anything.** Every pane's output is journaled to disk as it arrives. After a crash or `kill -9`, `keeptty` brings back your sessions, layouts, folders and full scrollback, and resumes each Claude Code conversation exactly, by its session id. (It's built to do the same after a reboot, but that hasn't been tested yet.)
 - **It knows what every agent is doing.** Working, done, or waiting for you, with the question it asked. `Ctrl-b Space` jumps to the agent that has waited longest.
-- **It can undo an agent.** `Ctrl-b u` shows what each turn changed in your project, whatever changed it (an edit, `rm -rf`, a script), and puts it back.
+- **It can undo an agent.** `Ctrl-b u` shows what each turn changed in your project, whatever changed it (an edit, `rm -rf`, a script), and puts it back. [Undo also works on its own](#undo-for-claude-code-in-any-terminal), in Claude Code in the terminal you have.
 - **It remembers.** 30 days of every pane, encrypted on disk. `keeptty search` finds text across all panes and agent conversations; `Ctrl-b t` scrubs a pane's past like a video.
 - **Agents never hold your real API keys** (Keyless): they get stand-ins, and a local relay swaps in the real key only for the host it belongs to.
 
-> Status: early (v0.3, [what changed](CHANGELOG.md)). macOS is the main platform and the best tested. Linux passes the same test suites in CI; treat it as a preview. Windows isn't supported.
+> Status: early (v0.4, [what changed](CHANGELOG.md)). macOS is the main platform and the best tested. Linux passes the same test suites in CI; treat it as a preview. Windows isn't supported.
 
 ## Install
 
@@ -63,6 +63,31 @@ panes = [
 ```bash
 keeptty up
 ```
+
+## Undo for Claude Code, in any terminal
+
+You don't have to switch to keeptty to get undo. After the install above:
+
+```bash
+keeptty undo on
+```
+
+Then, in Claude Code, in any terminal:
+
+```
+/keeptty:undo                put back what the last turn changed, whatever changed it
+/keeptty:undo list           what each turn changed
+/keeptty:undo 12 src/app.ts  only this file of step 12
+/keeptty:redo                take back the last undo
+```
+
+- **It brings back what `rm`, `mv` and scripts did,** not only Claude's own edits. Claude Code's `/rewind` restores the files its edit tools changed, and the conversation; it doesn't restore what a shell command deleted.
+- **When a turn deletes files, it says so** at the end of the turn.
+- **Your own later edits stay.** Undo tells you which files it left alone, and why.
+- **It costs no tokens.** The command never reaches the model. Claude learns with your next message which files are different now.
+- **Nothing leaves your computer.** The copies are encrypted, in keeptty's folder, and gone after 7 days. There is no server to run.
+
+`keeptty undo off` removes it. The add-on is a [Claude Code plugin](claude-plugin); you can also add it from Claude Code itself with `/plugin marketplace add colorgpt/keeptty` and `/plugin install keeptty@keeptty`.
 
 ## Why not just tmux?
 
@@ -119,12 +144,13 @@ node e2e/keys.mjs         # the window list, help, prompts, menus, settings
 node e2e/tmux-keys.mjs    # every key after Ctrl-b, compared with tmux 3.4
 node e2e/history.mjs      # archive, search, time travel, export
 node e2e/undo.mjs         # undo: rm -rf, choosing files, two agents, a crash in mid-turn
+node e2e/undo-addon.mjs   # undo in Claude Code without keeptty around it
 node e2e/team.mjs         # Claude agent team calls through the tmux shim (fake lead)
 node e2e/keyless.mjs      # Keyless with FAKE keys and a local fake API
 node e2e/m6.mjs           # config, keeptty up, encryption, MCP, passthrough, live upgrade
 ```
 
-These run in a temporary HOME with their own keeptty server, make no API calls and never touch your own sessions. `real-claude.mjs`, `keyless-claude.mjs` and `mcp-claude.mjs` start your real Claude Code (they send no message). `real-undo.mjs` (about $0.25 in API usage) and `real-team.mjs` (about $1) have real Claude Code do work, so they only run with `KEEPTTY_PAID_OK=1`.
+These run in a temporary HOME with their own keeptty server, make no API calls and never touch your own sessions. `real-addon.mjs` runs your real Claude Code with a throwaway home folder and a stand-in for the model. `real-claude.mjs`, `keyless-claude.mjs` and `mcp-claude.mjs` start your real Claude Code (they send no message). `real-undo.mjs` (about $0.25 in API usage) and `real-team.mjs` (about $1) have real Claude Code do work, so they only run with `KEEPTTY_PAID_OK=1`.
 
 ## Contributing
 

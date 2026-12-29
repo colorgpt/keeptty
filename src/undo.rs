@@ -107,6 +107,7 @@ struct Running {
     ms: u64,
     agent: String,
     pane: u32,
+    session: Option<String>,
     cmd: String,
 }
 
@@ -141,6 +142,43 @@ pub struct Turn {
     pub of: Vec<u64>,
     /// Lines added and removed, per file.
     pub stats: BTreeMap<String, (u32, u32)>,
+    /// Nobody said when it ended (the agent was killed): it took in what came right after.
+    pub cut: bool,
+}
+
+/// Which agent: its pane, or the start of its conversation's id when it isn't in one of
+/// keeptty's (Claude Code with keeptty's add-on, see `undo_hook.rs`).
+pub fn tag(pane: u32, session: Option<&str>) -> String {
+    match session {
+        _ if pane > 0 => format!("%{pane}"),
+        Some(s) => s.chars().take(4).collect(),
+        None => "?".into(),
+    }
+}
+
+impl Turn {
+    /// "in %3", or "(1f2e)" outside keeptty.
+    fn place(&self) -> String {
+        let t = tag(self.pane, self.session.as_deref());
+        if self.pane > 0 { format!("in {t}") } else { format!("({t})") }
+    }
+
+    /// "%3", or "claude 1f2e".
+    fn other(&self) -> String {
+        let t = tag(self.pane, self.session.as_deref());
+        if self.pane > 0 { t } else { format!("{} {t}", self.agent) }
+    }
+}
+
+/// What an undo or redo did, for agents that worked on these files before (`news`).
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct News {
+    pub ms: u64,
+    pub kind: String,
+    pub prompt: String,
+    pub back: Vec<String>,
+    pub gone: Vec<String>,
 }
 
 /// Who asked for a new turn.
@@ -195,6 +233,7 @@ pub struct TurnView {
     pub kind: String,
     pub pane: u32,
     pub agent: String,
+    pub session: Option<String>,
     pub prompt: String,
     pub start: u64,
     pub end: Option<u64>,
@@ -454,7 +493,9 @@ impl Store {
             None => {
                 let mut salt = [0u8; 32];
                 getrandom::getrandom(&mut salt).map_err(|e| anyhow!("random: {e}"))?;
-                Meta { root: root.to_string_lossy().into(), salt: hex(&salt), next: 1, limit: FILE_CAP, swept_ms: now_ms(), ..Default::default() }
+                // After steps that are there already, should this file alone be lost.
+                let last = fs::read_dir(dir.join("turns"))?.flatten().filter_map(|e| e.file_name().to_str()?.parse::<u64>().ok()).max();
+                Meta { root: root.to_string_lossy().into(), salt: hex(&salt), next: last.unwrap_or(0) + 1, limit: FILE_CAP, swept_ms: now_ms(), ..Default::default() }
             }
         };
         let mut s = Store {
@@ -921,6 +962,7 @@ impl Store {
         if let Some(r) = self.meta.running.last() {
             t.agent = r.agent.clone();
             t.pane = r.pane;
+            t.session = r.session.clone();
             t.prompt = r.cmd.clone();
         }
         self.finish(&mut t, now, false)?;
@@ -988,8 +1030,24 @@ impl Store {
 
     /// `end`, with the commands the agent left running.
     pub fn end_with(&mut self, uid: &str, touched: &[String], left: &[String], guess: bool) -> Result<Option<TurnView>> {
+        self.end_step(uid, None, touched, left, guess, false)
+    }
+
+    /// Ends turns whose agent is gone. They would take in everything that happens from here on,
+    /// and make each file look like it might be theirs.
+    pub fn end_dead(&mut self, alive: impl Fn(&Turn) -> bool) -> Result<()> {
+        let dead: Vec<(String, u64)> = self.turns().into_iter().filter(|t| t.kind == "turn" && t.end.is_none() && !alive(t)).map(|t| (t.uid, t.n)).collect();
+        for (uid, n) in dead {
+            self.end_step(&uid, Some(n), &[], &[], false, true)?;
+        }
+        Ok(())
+    }
+
+    /// `end_with`, for step `n` only; `cut` when it's a guess that it ended before now.
+    pub fn end_step(&mut self, uid: &str, n: Option<u64>, touched: &[String], left: &[String], guess: bool, cut: bool) -> Result<Option<TurnView>> {
         let turns = self.turns();
-        let Some(mut t) = turns.into_iter().rev().find(|t| t.uid == uid && t.end.is_none() && t.kind == "turn") else { return Ok(None) };
+        let Some(mut t) = turns.into_iter().rev().find(|t| t.uid == uid && t.end.is_none() && t.kind == "turn" && n.is_none_or(|n| n == t.n)) else { return Ok(None) };
+        t.cut = cut;
         let now = self.scan()?;
         for p in touched {
             let p = real_path(Path::new(p)).to_string_lossy().into_owned();
@@ -998,7 +1056,7 @@ impl Store {
             }
         }
         for cmd in left {
-            self.meta.running.push(Running { ms: now_ms(), agent: t.agent.clone(), pane: t.pane, cmd: cmd.chars().take(200).collect() });
+            self.meta.running.push(Running { ms: now_ms(), agent: t.agent.clone(), pane: t.pane, session: t.session.clone(), cmd: cmd.chars().take(200).collect() });
         }
         let extra = self.meta.running.len().saturating_sub(10);
         self.meta.running.drain(..extra);
@@ -1054,10 +1112,10 @@ impl Store {
         if t.kind == BETWEEN && t.prompt.is_empty() {
             notes.push("no agent was in a turn: these may be your own edits".into());
         } else if t.kind == BETWEEN {
-            notes.push(format!("these may be your own edits, or the work of `{}`, which {} in %{} left running", t.prompt, t.agent, t.pane));
+            notes.push(format!("these may be your own edits, or the work of `{}`, which {} {} left running", t.prompt, t.agent, t.place()));
         }
         for o in overlapping(t, all) {
-            let s = format!("{} in %{} worked here at the same time (step {})", o.agent, o.pane, o.n);
+            let s = format!("{} {} worked here at the same time (step {})", o.agent, o.place(), o.n);
             if !notes.contains(&s) {
                 notes.push(s);
             }
@@ -1073,6 +1131,9 @@ impl Store {
             let more = if outside.len() > 1 { format!(" and {} more", outside.len() - 1) } else { String::new() };
             notes.push(format!("it also wrote {}{more}, outside this folder; undo doesn't cover that", crate::server::tilde(p)));
         }
+        if t.cut {
+            notes.push("it was cut off, so what you changed yourself right after may be in it too".into());
+        }
         if t.late_ms > 0 {
             notes.push(format!("the copy before this turn took {} s, so changes in its first seconds may be missing", t.late_ms / 1000));
         }
@@ -1081,6 +1142,7 @@ impl Store {
             kind: t.kind.clone(),
             pane: t.pane,
             agent: t.agent.clone(),
+            session: t.session.clone(),
             prompt: t.prompt.clone(),
             start: t.start,
             end: t.end,
@@ -1142,8 +1204,8 @@ impl Store {
             let cur = self.at(now, &path)?;
             let abs = self.root.join(OsStr::from_bytes(&path)).to_string_lossy().into_owned();
             let mine = t.touched.contains(&abs);
-            let theirs = others.iter().find(|(o, _)| o.touched.contains(&abs)).map(|(o, _)| o.pane);
-            let maybe = others.iter().find(|(_, p)| p.contains(&path)).map(|(o, _)| o.pane);
+            let theirs = others.iter().find(|(o, _)| o.touched.contains(&abs)).map(|(o, _)| o.other());
+            let maybe = others.iter().find(|(_, p)| p.contains(&path)).map(|(o, _)| o.other());
             let change = match (&n.before, &n.after) {
                 (None, _) => 'A',
                 (_, None) => 'D',
@@ -1178,10 +1240,10 @@ impl Store {
             if pick && !mine {
                 if let Some(o) = theirs {
                     pick = false;
-                    note = format!("changed by %{o}, not by this agent");
+                    note = format!("changed by {o}, not by this agent");
                 } else if let Some(o) = maybe {
                     pick = false;
-                    note = format!("could be %{o}'s work: both ran at the same time");
+                    note = format!("could be {o}'s work: both ran at the same time");
                 }
             }
             let path_s = show(&path);
@@ -1259,10 +1321,15 @@ impl Store {
     /// The step `keeptty undo` means when you don't name one: the newest turn that isn't
     /// undone yet.
     pub fn newest(&mut self) -> Result<Option<u64>> {
-        self.newest_of(&["turn", "save"], "undo")
+        self.newest_of(&["turn", "save"], "undo", None)
     }
 
-    fn newest_of(&mut self, kinds: &[&str], by: &str) -> Result<Option<u64>> {
+    /// The same, of one conversation's turns.
+    pub fn newest_in(&mut self, session: &str) -> Result<Option<u64>> {
+        self.newest_of(&["turn"], "undo", Some(session))
+    }
+
+    fn newest_of(&mut self, kinds: &[&str], by: &str, session: Option<&str>) -> Result<Option<u64>> {
         let now = self.look()?;
         let all = self.turns();
         // Steps already reversed once: whatever is left of them was left on purpose.
@@ -1271,8 +1338,10 @@ impl Store {
         // undone again: a later step deleted the same file. That one is meant then, not this.
         let mut later: HashSet<Vec<u8>> = HashSet::new();
         for t in all.iter().rev() {
-            let wanted = kinds.contains(&t.kind.as_str());
-            if !wanted && t.kind != BETWEEN {
+            let wanted = kinds.contains(&t.kind.as_str()) && session.is_none_or(|s| t.session.as_deref() == Some(s));
+            // Another conversation's turn is no candidate, but it may have changed a file later.
+            let other = session.is_some() && t.kind == "turn";
+            if !wanted && t.kind != BETWEEN && !other {
                 continue;
             }
             let f = self.files(std::slice::from_ref(t), &all, &now)?;
@@ -1315,7 +1384,7 @@ impl Store {
 
     /// Puts back what the newest undo took away.
     pub fn redo(&mut self, pick: &Pick) -> Result<Option<Report>> {
-        match self.newest_of(&["undo"], "redo")? {
+        match self.newest_of(&["undo"], "redo", None)? {
             Some(n) => self.reverse(n, false, pick, "redo").map(Some),
             None => Ok(None),
         }
@@ -1409,6 +1478,13 @@ impl Store {
         let after = self.scan()?;
         if self.finish(&mut t, after, false)? == 0 {
             rep.n = 0;
+        } else {
+            let prompt = set.iter().rev().map(|t| &t.prompt).find(|p| !p.is_empty()).cloned().unwrap_or_default();
+            let mut news = news(&self.dir);
+            news.push(News { ms: now_ms(), kind: kind.into(), prompt, back: rep.put_back.clone(), gone: rep.removed.clone() });
+            let extra = news.len().saturating_sub(20);
+            news.drain(..extra);
+            let _ = save_sealed(&self.dir.join("news"), &serde_json::to_vec(&news)?);
         }
         self.save_meta()?;
         Ok(rep)
@@ -1600,6 +1676,21 @@ impl Store {
     pub fn forget(self) -> io::Result<()> {
         fs::remove_dir_all(&self.dir)
     }
+}
+
+fn news(dir: &Path) -> Vec<News> {
+    crypt::read(&dir.join("news")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// What was undone and redone in a project after `ms`, oldest first. It waits for no lock, and
+/// needs no key when there is nothing.
+pub fn news_since(home: &Path, root: &Path, ms: u64) -> Vec<News> {
+    let dir = project_dir(home, root);
+    let fresh = fs::metadata(dir.join("news")).is_ok_and(|m| stamp(&m).1 / 1_000_000 >= ms as i64);
+    if !fresh {
+        return Vec::new();
+    }
+    news(&dir).into_iter().filter(|n| n.ms > ms).collect()
 }
 
 /// How long an agent's first tool call may wait for the "before" copy.

@@ -4,9 +4,11 @@
 //!
 //! - Cipher: ChaCha20-Poly1305 (ring), a random 96-bit nonce per sealed piece.
 //! - Key: 32 random bytes made on first use, kept in the macOS login Keychain (service
-//!   "keeptty", account "history-key"). When `KEEPTTY_HOME` is set (tests, custom setups), with
-//!   `KEEPTTY_KEY_STORE=file`, or without a login Keychain (Linux), it's a 0600 file
-//!   `history.key` in keeptty's folder instead.
+//!   "keeptty", account "history-key"). With `KEEPTTY_HOME` pointing at a folder of your own
+//!   (tests, custom setups), with `KEEPTTY_KEY_STORE=file`, or without a login Keychain (Linux),
+//!   it's a 0600 file `history.key` in keeptty's folder instead. So it is when undo in Claude
+//!   Code (`undo_hook.rs`) was here first: it runs with every message, and macOS asks for
+//!   permission again after each update of a program that isn't signed.
 //! - A sealed file is `PMXE` `1` `nonce(12)` `ciphertext+tag`. The journal is append-only,
 //!   so each record is sealed on its own and wrapped in a record of kind 9.
 //! - Files written before encryption (or with `history.encrypt = false`) stay readable.
@@ -14,6 +16,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
@@ -35,18 +38,63 @@ pub fn key_place() -> String {
     }
 }
 
+static NO_NEW_ITEM: AtomicBool = AtomicBool::new(false);
+
+/// For `keeptty undo` and its hooks: if there is no key yet, make a file, not a Keychain item.
+pub fn no_new_item() {
+    NO_NEW_ITEM.store(true, Ordering::Relaxed);
+}
+
+/// What decides where the key is.
+struct Facts {
+    /// keeptty's folder isn't the usual one.
+    own_home: bool,
+    /// `KEEPTTY_KEY_STORE=file`.
+    forced: bool,
+    /// This Mac has a login Keychain.
+    keychain: bool,
+    /// There is a key file.
+    file: bool,
+    no_new_item: bool,
+}
+
+/// Should the key be a file? `item` asks the Keychain whether it has one: every program has to
+/// come to the same answer, or it can't read what the others wrote.
+fn in_file(f: &Facts, item: impl FnOnce() -> bool) -> bool {
+    f.own_home || f.forced || !f.keychain || ((f.file || f.no_new_item) && !item())
+}
+
 /// `None` = the Keychain; `Some(path)` = the key file.
 fn store() -> Option<PathBuf> {
-    let home = crate::paths::get().home;
-    let custom = std::env::var_os("KEEPTTY_HOME").is_some_and(|h| !h.is_empty());
-    let file = std::env::var("KEEPTTY_KEY_STORE").as_deref() == Ok("file");
-    let keychain = cfg!(target_os = "macos")
-        && Path::new(&crate::shell::home()).join("Library/Keychains/login.keychain-db").exists();
-    if custom || file || !keychain {
-        Some(home.join("history.key"))
-    } else {
-        None
-    }
+    static S: OnceLock<Option<PathBuf>> = OnceLock::new();
+    S.get_or_init(|| {
+        let home = crate::paths::get().home;
+        let path = home.join("history.key");
+        let usual = crate::paths::default_home();
+        let same = |a: &Path, b: &Path| a == b || fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b));
+        let f = Facts {
+            // Every pane has `KEEPTTY_HOME`, also when it's the usual folder.
+            own_home: !same(&home, &usual),
+            forced: std::env::var("KEEPTTY_KEY_STORE").as_deref() == Ok("file"),
+            keychain: cfg!(target_os = "macos") && Path::new(&crate::shell::home()).join("Library/Keychains/login.keychain-db").exists(),
+            file: path.exists(),
+            no_new_item: NO_NEW_ITEM.load(Ordering::Relaxed),
+        };
+        in_file(&f, || has_item("keeptty", "history-key")).then_some(path)
+    })
+    .clone()
+}
+
+/// Whether the Keychain has an item. It reads no secret, so macOS never asks you about it.
+#[cfg(target_os = "macos")]
+fn has_item(service: &str, account: &str) -> bool {
+    use security_framework::item::{ItemClass, ItemSearchOptions};
+    ItemSearchOptions::new().class(ItemClass::generic_password()).service(service).account(account).load_attributes(true).search().is_ok_and(|r| !r.is_empty())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn has_item(_: &str, _: &str) -> bool {
+    false
 }
 
 fn hex(b: &[u8]) -> String {
@@ -62,21 +110,31 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 fn load_or_make() -> Result<Vec<u8>, String> {
     match store() {
         Some(path) => {
-            if let Ok(s) = fs::read_to_string(&path) {
-                return unhex(&s).filter(|k| k.len() == 32).ok_or_else(|| format!("{} is damaged", path.display()));
+            if !path.exists() {
+                make_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             }
-            let k = fresh();
-            if let Some(d) = path.parent() {
-                fs::create_dir_all(d).map_err(|e| e.to_string())?;
-            }
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            f.write_all(hex(&k).as_bytes()).map_err(|e| e.to_string())?;
-            Ok(k)
+            let s = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            unhex(&s).filter(|k| k.len() == 32).ok_or_else(|| format!("{} is damaged", path.display()))
         }
         None => keychain(),
     }
+}
+
+/// Makes the key file. Several programs may do it at the same moment: the first one's key stays,
+/// and it's there whole or not at all.
+fn make_file(path: &Path) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".key-{}", uuid::Uuid::new_v4().simple()));
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let r = f.write_all(hex(&fresh()).as_bytes()).and_then(|_| f.sync_all()).and_then(|_| match fs::hard_link(&tmp, path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    });
+    let _ = fs::remove_file(&tmp);
+    r
 }
 
 fn fresh() -> Vec<u8> {
@@ -236,6 +294,56 @@ pub fn test_key() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everyone_finds_the_same_key() {
+        let f = |own_home, file, no_new_item| Facts { own_home, forced: false, keychain: true, file, no_new_item };
+        let yes = || true;
+        let no = || false;
+        // The server, and anything typed in one of its panes: the Keychain.
+        assert!(!in_file(&f(false, false, false), no) && !in_file(&f(false, false, true), yes));
+        // Undo in Claude Code came first: a file, and the server started later uses it too.
+        assert!(in_file(&f(false, false, true), no) && in_file(&f(false, true, false), no));
+        // A stray file next to the Keychain's key: the Keychain's.
+        assert!(!in_file(&f(false, true, true), yes));
+        // Tests and folders of your own: a file, and the Keychain isn't even asked.
+        assert!(in_file(&f(true, false, false), || unreachable!()));
+    }
+
+    /// Puts a made-up item in the login Keychain and takes it out again, so only by hand:
+    /// `cargo test a_keychain_item -- --ignored`.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "macos")]
+    fn a_keychain_item_is_found_without_reading_it() {
+        use security_framework::passwords::{delete_generic_password, set_generic_password};
+        let name = format!("keeptty-test-{}", uuid::Uuid::new_v4());
+        assert!(!has_item(&name, "a"));
+        set_generic_password(&name, "a", b"made up").unwrap();
+        let (found, other) = (has_item(&name, "a"), has_item(&name, "b"));
+        delete_generic_password(&name, "a").unwrap();
+        assert!(found && !other && !has_item(&name, "a"));
+    }
+
+    #[test]
+    fn a_key_file_made_twice_at_once_is_one_key() {
+        let dir = std::env::temp_dir().join(format!("keeptty-key-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("history.key");
+        let got: Vec<String> = std::thread::scope(|s| {
+            let t: Vec<_> = (0..16)
+                .map(|_| {
+                    s.spawn(|| {
+                        make_file(&path).unwrap();
+                        fs::read_to_string(&path).unwrap()
+                    })
+                })
+                .collect();
+            t.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(got.iter().all(|g| g.len() == 64 && *g == got[0]));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing left behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn seal_open_and_records() {

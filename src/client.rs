@@ -433,6 +433,9 @@ pub fn hook(args: &[String]) -> Result<i32> {
     let mut input = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
     let data: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+    if event == "UserPromptSubmit" && crate::undo_hook::slash(data["prompt"].as_str().unwrap_or("")).is_some() {
+        return Ok(0); // The add-on answers it, so no turn starts.
+    }
     let p = paths::get();
     if let Ok(mut s) = UnixStream::connect(&p.sock) {
         let _ = s.set_write_timeout(Some(Duration::from_secs(2)));

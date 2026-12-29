@@ -1,0 +1,11 @@
+{
+  "name": "keeptty",
+  "version": "0.4.0",
+  "description": "Undo for Claude Code. /keeptty:undo puts back everything the last turn changed in your project: edits, rm -rf, scripts, subagents. Encrypted copies on your own computer.",
+  "author": { "name": "ColorGPT", "url": "https://www.colorgpt.io/keeptty" },
+  "homepage": "https://www.colorgpt.io/keeptty",
+  "repository": "https://github.com/colorgpt/keeptty",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["undo", "rewind", "restore", "backup", "files"],
+  "hooks": "./hooks/interrupt.json"
+}

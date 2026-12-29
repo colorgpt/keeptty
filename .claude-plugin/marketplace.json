@@ -1,0 +1,11 @@
+{
+  "name": "keeptty",
+  "owner": { "name": "ColorGPT", "url": "https://www.colorgpt.io/keeptty" },
+  "plugins": [
+    {
+      "name": "keeptty",
+      "source": "./claude-plugin",
+      "description": "Undo for Claude Code. /keeptty:undo puts back everything the last turn changed in your project: edits, rm -rf, scripts, subagents."
+    }
+  ]
+}

@@ -13,7 +13,25 @@ use serde_json::{json, Value};
 use crate::history::fmt_ago;
 use crate::persist::now_ms;
 use crate::undo::{self, FileView, Pick, Status, Store, TurnView, BETWEEN};
+use crate::undo_hook;
 use crate::undo_ui::{about, report_line, who};
+
+/// Set to the conversation's id when this answers `/keeptty:undo` in Claude Code: there is
+/// nobody to ask, and "the newest turn" is this conversation's.
+pub const CHAT: &str = "KEEPTTY_UNDO_CHAT";
+
+const CHAT_HELP: &str = "/keeptty:undo                put back what the last turn changed, whatever changed it
+/keeptty:undo list           what each turn changed
+/keeptty:undo show 12        step 12, line by line
+/keeptty:undo 12 [files...]  put back step 12, or only these files or folders of it
+/keeptty:undo --since 12     step 12 and everything after it
+/keeptty:undo --all          also files that changed again later, and other agents' files
+/keeptty:undo save [name]    a point of your own to come back to
+/keeptty:redo                take back the last undo
+
+It covers files in the project folder: not databases, commits, pushes, or anything outside it.
+node_modules, build folders and very big files aren't copied; undo leaves those alone.
+";
 
 const HELP: &str = "keeptty undo: put back what an agent's turn changed, whatever changed it (edits, rm, mv, scripts)
 
@@ -26,6 +44,8 @@ const HELP: &str = "keeptty undo: put back what an agent's turn changed, whateve
   keeptty undo save [name]     a point of your own to come back to
   keeptty undo status          every project with saved copies, and their size
   keeptty undo forget          delete this project's saved copies
+  keeptty undo on | off        undo for Claude Code in any terminal, without keeptty around it:
+                               /keeptty:undo in Claude
 
   -y      don't ask
   --all   also files that changed again later, and other agents' files
@@ -177,8 +197,17 @@ fn headline(t: &TurnView, now: u64) -> String {
     s
 }
 
-/// An agent at work in this project right now, as the daemon sees it.
-fn working(root: &Path) -> Option<String> {
+/// An agent at work in this project right now: in one of keeptty's panes, or a Claude with the
+/// add-on (not the one you type this in).
+fn working(home: &Path, root: &Path, chat: Option<&str>) -> Option<String> {
+    in_pane(root).or_else(|| {
+        let turns = Store::open(home, root).ok()?.turns();
+        let t = turns.iter().find(|t| undo_hook::is_ours(t) && t.end.is_none() && t.session.as_deref() != chat)?;
+        Some(format!("{} {} is working in this folder right now", t.agent, undo::tag(t.pane, t.session.as_deref())))
+    })
+}
+
+fn in_pane(root: &Path) -> Option<String> {
     let v: Value = serde_json::from_str(&crate::client::query(&["json"]).ok()??).ok()?;
     let root = root.to_string_lossy();
     v["panes"].as_object()?.iter().find(|(_, p)| p["agent"]["state"] == "working" && p["undo"]["root"] == *root).map(|(id, p)| {
@@ -206,13 +235,19 @@ fn ask(q: &str, yes: bool) -> Result<bool> {
     Ok(ok)
 }
 
-fn print_report(r: &undo::Report, json: bool) -> i32 {
+fn print_report(r: &undo::Report, json: bool, redo: bool, told: bool) -> i32 {
     if json {
         println!("{}", serde_json::to_string_pretty(r).unwrap_or_default());
         return !r.failed.is_empty() as i32;
     }
-    let s = report_line(r);
-    println!("{}{}.", s[..1].to_uppercase(), &s[1..]);
+    match r.put_back.len() + r.removed.len() {
+        1 if redo => println!("Redone: 1 file is as the turn left it."),
+        n if redo && n > 0 => println!("Redone: {n} files are as the turn left them."),
+        _ => {
+            let s = report_line(r);
+            println!("{}{}.", s[..1].to_uppercase(), &s[1..]);
+        }
+    }
     for (p, why) in &r.left {
         println!("  {} {p}{}", paint("left", "90"), if why.is_empty() { String::new() } else { format!(": {why}") });
     }
@@ -220,21 +255,36 @@ fn print_report(r: &undo::Report, json: bool) -> i32 {
         println!("  {} {p}: {why}", paint("failed", "31"));
     }
     if r.n > 0 {
-        println!("{}", paint("keeptty redo takes this back. The agent doesn't know its files changed, so tell it.", "90"));
+        let agent = if told { "Claude hears about it with your next message." } else { "The agent doesn't know its files changed, so tell it." };
+        println!("{}", paint(&format!("{} takes this back. {agent}", if redo { "keeptty undo" } else { "keeptty redo" }), "90"));
     }
     !r.failed.is_empty() as i32
 }
 
 pub fn run(args: &[String]) -> Result<i32> {
     let redo = args.first().is_some_and(|a| a == "redo");
-    let a = parse(&args[1..])?;
+    crate::crypt::no_new_item();
     let home = crate::paths::get().home;
+    match args.get(1).map(String::as_str).filter(|_| !redo) {
+        Some("hook") => return undo_hook::run(&args[2..]),
+        Some("on") if args.len() == 2 => return undo_hook::on(&home),
+        Some("off") if args.len() == 2 => return undo_hook::off(&home),
+        _ => {}
+    }
+    let chat = std::env::var(CHAT).ok().filter(|s| !s.is_empty());
+    let chat = chat.as_deref();
+    let mut a = parse(&args[1..])?;
+    a.yes |= chat.is_some();
     let now = now_ms();
     let first = a.words.first().map(String::as_str);
     match first {
         Some("help") => {
-            print!("{HELP}");
+            print!("{}", if chat.is_some() { CHAT_HELP } else { HELP });
             return Ok(0);
+        }
+        Some("forget" | "on" | "off") if chat.is_some() => {
+            println!("In a terminal: keeptty undo {}", first.unwrap_or(""));
+            return Ok(1);
         }
         Some("status") if !redo => {
             let ps = undo::projects(&home);
@@ -245,6 +295,10 @@ pub fn run(args: &[String]) -> Result<i32> {
             let cfg = crate::config::get();
             let u = &cfg.undo;
             println!("undo is {}: kept {} days, up to {} for all projects together", if u.keep { "on" } else { "off (undo.keep)" }, u.days, undo::size(u.max_mb << 20));
+            match undo_hook::last_used(&home) {
+                Some(ms) => println!("in Claude Code outside keeptty: last used {}", fmt_ago(ms, now)),
+                None => println!("in Claude Code outside keeptty: keeptty undo on"),
+            }
             for m in &ps {
                 println!("  {:>9}  {:>7} files  {:>10}  {}", undo::size(m.size), m.files, fmt_ago(m.last_ms, now), crate::server::tilde(&m.root));
             }
@@ -261,16 +315,25 @@ pub fn run(args: &[String]) -> Result<i32> {
         return Ok(0);
     }
     if !undo::exists(&home, &root) {
-        println!("Nothing saved for {place} yet. keeptty copies a project when an agent works in it inside keeptty, or with: keeptty undo save");
+        match chat {
+            Some(_) => println!("Nothing saved for {place} yet. That starts with your next message to Claude."),
+            None => println!("Nothing saved for {place} yet. keeptty copies a project when an agent works in it inside keeptty, when Claude Code does in any terminal (keeptty undo on), or with: keeptty undo save"),
+        }
         return Ok(1);
     }
+    // A Claude outside keeptty that was killed in a turn: nobody else ends that.
+    let told = {
+        let mut s = Store::open(&home, &root)?;
+        s.end_dead(|t| !undo_hook::is_ours(t) || undo_hook::alive(&home, t))?;
+        chat.is_some() || s.turns().iter().any(|t| undo_hook::is_ours(t) && undo_hook::alive(&home, t))
+    };
     if redo {
         let pick = Pick { paths: None, all: a.all };
-        if let Some(w) = working(&root) {
+        if let Some(w) = working(&home, &root, chat) {
             println!("{w}.");
         }
         return match Store::open(&home, &root)?.redo(&pick)? {
-            Some(r) => Ok(print_report(&r, a.json)),
+            Some(r) => Ok(print_report(&r, a.json, true, told)),
             None => {
                 println!("Nothing to redo in {place}.");
                 Ok(1)
@@ -341,8 +404,15 @@ pub fn run(args: &[String]) -> Result<i32> {
                 let mut s = Store::open(&home, &root)?;
                 let n = match n {
                     Some(n) => n,
-                    None => match s.newest()? {
+                    None => match if let Some(c) = chat { s.newest_in(c)? } else { s.newest()? } {
                         Some(n) => n,
+                        None if chat.is_some() => {
+                            println!("Nothing to undo in this conversation.");
+                            if s.newest()?.is_some() {
+                                println!("What else changed in {place}: keeptty undo list");
+                            }
+                            return Ok(1);
+                        }
                         None => {
                             println!("Nothing to undo in {place}.");
                             if let Some(b) = beside(&s.view(usize::MAX)?.turns, 0, true) {
@@ -364,7 +434,10 @@ pub fn run(args: &[String]) -> Result<i32> {
                     let Some(mut t) = v.turns.into_iter().find(|t| t.n == n) else { bail!("there is no step {n} (see: keeptty undo list)") };
                     t.notes.extend(beside);
                     if !a.json {
-                        println!("{place}\n{}", headline(&t, now));
+                        if chat.is_none() {
+                            println!("{place}");
+                        }
+                        println!("{}", headline(&t, now));
                     }
                     (n, t.files, t.notes)
                 }
@@ -400,7 +473,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 for n in &notes {
                     println!("{}", paint(&format!("Note: {n}."), "33"));
                 }
-                if let Some(w) = working(&root) {
+                if let Some(w) = working(&home, &root, chat) {
                     println!("{}", paint(&format!("Note: {w}."), "33"));
                 }
             }
@@ -416,7 +489,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             // Without a choice of files, let undo tidy up folders and report what it left.
             let pick = if only.is_none() { Pick { paths: None, all: a.all } } else { pick };
             let r = Store::open(&home, &root)?.undo(n, since, &pick)?;
-            Ok(print_report(&r, a.json))
+            Ok(print_report(&r, a.json, false, told))
         }
     }
 }

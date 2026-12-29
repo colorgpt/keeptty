@@ -158,7 +158,10 @@ fn lane(home: PathBuf, root: PathBuf, rx: Receiver<Job>, tx: Sender<Msg>) {
                 continue;
             }
             Job::Begin(who, asked) => {
-                let r = open().and_then(|mut s| s.begin(&who, asked).map_err(words));
+                let r = open().and_then(|mut s| {
+                    s.end_dead(|t| crate::undo_hook::alive(&home, t)).map_err(words)?;
+                    s.begin(&who, asked).map_err(words)
+                });
                 if let Err(e) = &r {
                     eprintln!("[{}] undo: %{} in {}: {e}", now_ms(), who.pane, root.display());
                 }
@@ -200,11 +203,37 @@ fn lane(home: PathBuf, root: PathBuf, rx: Receiver<Job>, tx: Sender<Msg>) {
 pub fn close_stale(home: &Path, started: u64) {
     for m in undo::projects(home) {
         if let Ok(mut s) = Store::open(home, Path::new(&m.root)) {
-            let open: HashSet<String> = s.turns().into_iter().filter(|t| t.kind == "turn" && t.end.is_none() && t.start < started).map(|t| t.uid).collect();
+            // (A Claude outside keeptty may well be at work.)
+            let ours = |t: &undo::Turn| !crate::undo_hook::is_ours(t) || !crate::undo_hook::alive(home, t);
+            let open: HashSet<String> = s.turns().into_iter().filter(|t| t.kind == "turn" && t.end.is_none() && t.start < started && ours(t)).map(|t| t.uid).collect();
             for uid in open {
                 let _ = s.end(&uid, &[], false);
             }
         }
+    }
+}
+
+/// A message to Claude, as undo shows it.
+pub fn short_prompt(s: &str) -> String {
+    // Claude goes on by itself when a background command finishes.
+    let s = match s.trim_start().strip_prefix("<task-notification>") {
+        Some(x) => x.split_once("<summary>").and_then(|x| x.1.split_once("</summary>")).map_or("a background command finished", |x| x.0),
+        None => s,
+    };
+    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect()
+}
+
+/// From a tool hook of Claude's: the file an edit tool writes, or the command it leaves running.
+pub fn note_tool(data: &Value, touched: &mut Vec<String>, left: &mut Vec<String>) {
+    let input = &data["tool_input"];
+    if matches!(data["tool_name"].as_str(), Some("Edit" | "Write" | "MultiEdit" | "NotebookEdit")) {
+        if let Some(f) = input["file_path"].as_str().or(input["notebook_path"].as_str()) {
+            if touched.len() < 5000 && !touched.iter().any(|t| t == f) {
+                touched.push(f.to_string());
+            }
+        }
+    } else if let Some(c) = input["command"].as_str().filter(|_| input["run_in_background"] == true && left.len() < 10) {
+        left.push(c.split_whitespace().collect::<Vec<_>>().join(" "));
     }
 }
 
@@ -380,29 +409,13 @@ impl Server {
                     self.undo_end(id);
                 }
                 if let Some(p) = self.panes.get_mut(&id) {
-                    let s = data["prompt"].as_str().unwrap_or("");
-                    // Claude goes on by itself when a background command finishes.
-                    let s = match s.trim_start().strip_prefix("<task-notification>") {
-                        Some(x) => x.split_once("<summary>").and_then(|x| x.1.split_once("</summary>")).map_or("a background command finished", |x| x.0),
-                        None => s,
-                    };
-                    p.undo.prompt = s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
+                    p.undo.prompt = short_prompt(data["prompt"].as_str().unwrap_or(""));
                 }
                 self.undo_begin(id, true);
             }
-            "PostToolUse" if matches!(data["tool_name"].as_str(), Some("Edit" | "Write" | "MultiEdit" | "NotebookEdit")) => {
-                let input = &data["tool_input"];
-                if let (Some(f), Some(p)) = (input["file_path"].as_str().or(input["notebook_path"].as_str()), self.panes.get_mut(&id)) {
-                    if p.undo.touched.len() < 5000 && !p.undo.touched.iter().any(|t| t == f) {
-                        p.undo.touched.push(f.to_string());
-                    }
-                }
-            }
-            "PostToolUse" if data["tool_input"]["run_in_background"] == true => {
-                if let (Some(c), Some(p)) = (data["tool_input"]["command"].as_str(), self.panes.get_mut(&id)) {
-                    if p.undo.left.len() < 10 {
-                        p.undo.left.push(c.split_whitespace().collect::<Vec<_>>().join(" "));
-                    }
+            "PostToolUse" => {
+                if let Some(p) = self.panes.get_mut(&id) {
+                    note_tool(data, &mut p.undo.touched, &mut p.undo.left);
                 }
             }
             _ => {}
@@ -810,7 +823,7 @@ impl Server {
 /// "claude %3", "undo of #4".
 pub fn who(t: &TurnView) -> String {
     match t.kind.as_str() {
-        "turn" => format!("{} %{}", t.agent, t.pane),
+        "turn" => format!("{} {}", t.agent, undo::tag(t.pane, t.session.as_deref())),
         "save" => "saved point".into(),
         BETWEEN => "in between".into(),
         k => k.to_string(),

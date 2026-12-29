@@ -18,7 +18,7 @@ pub struct Paths {
     pub hooks: PathBuf,
 }
 
-fn default_home() -> PathBuf {
+pub fn default_home() -> PathBuf {
     let user = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
     if cfg!(target_os = "macos") {
         return user.join("Library/Application Support/keeptty");

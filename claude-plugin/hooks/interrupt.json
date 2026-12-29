@@ -1,0 +1,16 @@
+{
+  "description": "Ends the turn when you press Esc. In a file of its own: Claude Code before 2.1.335 does not know this hook and would refuse the others with it.",
+  "hooks": {
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hook.sh\" Interrupt",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

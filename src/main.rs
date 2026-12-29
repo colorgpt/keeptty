@@ -35,6 +35,7 @@ mod tmux;
 mod transcripts;
 mod undo;
 mod undo_cli;
+mod undo_hook;
 mod undo_ui;
 mod upgrade;
 mod up;
@@ -78,6 +79,8 @@ Undo (your files are copied, encrypted, before and after every agent turn; keept
                             whatever changed it: edits, rm, mv, scripts. Asks first.
   keeptty redo                 take back the last undo
   keeptty undo list | show 12  what each turn changed
+  keeptty undo on              the same for Claude Code in any terminal, without keeptty around
+                            it: /keeptty:undo in Claude puts the last turn back
 
 Keyless (agents only ever see stand-in keys; keeptty keyless help):
   keeptty keyless add openai --host api.openai.com   save a real key in the Keychain

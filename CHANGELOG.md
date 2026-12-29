@@ -1,5 +1,19 @@
 # Changes
 
+## 0.4.0 (2026-12-29)
+
+**Undo for Claude Code, in any terminal.**
+
+- **`keeptty undo on` adds undo to Claude Code itself.** You don't have to run keeptty around it. `/keeptty:undo` puts back everything the last turn changed in your project: edits, `rm -rf`, `mv`, scripts, subagents. `/keeptty:redo` takes that back. Both cost no tokens.
+- When a turn deletes files, Claude Code says so at the end of the turn.
+- After an undo, Claude is told with your next message which files are different now. That also works inside keeptty and after `Ctrl-b u`.
+- `keeptty undo off` removes it.
+
+**Fixed**
+
+- **On a Mac, `keeptty undo`, `search`, `replay` and `export` typed in a keeptty pane looked for the encryption key in the wrong place.** They could miss what the server had saved, and make a second key next to it. (`Ctrl-b u` and `Ctrl-b /` were not affected.)
+- After a redo, `keeptty redo` said how to redo; now it says how to undo it again.
+
 ## 0.3.3 (2026-12-28)
 
 - **A Claude you never wrote to no longer quits after a restart.** Claude saves a conversation with its first message. If you had opened Claude, sent nothing, and the computer or keeptty restarted, keeptty asked for a conversation that didn't exist, and Claude ended with "No conversation found". Now it starts as a new Claude, with the same flags. Conversations with messages come back as before.

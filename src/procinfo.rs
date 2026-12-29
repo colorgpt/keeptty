@@ -27,6 +27,35 @@ pub fn snapshot() -> HashMap<u32, Proc> {
     map
 }
 
+/// One process: its parent, when it started (to tell it from a later one with the same number)
+/// and its name. Without `ps`, so it takes no time.
+pub struct One {
+    pub ppid: u32,
+    pub start: u64,
+    pub name: String,
+}
+
+#[cfg(target_os = "macos")]
+pub fn one(pid: u32) -> Option<One> {
+    let mut i: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let r = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, &mut i as *mut _ as *mut libc::c_void, size) };
+    if r != size {
+        return None;
+    }
+    let name: Vec<u8> = i.pbi_comm.iter().map(|&c| c as u8).take_while(|&b| b != 0).collect();
+    Some(One { ppid: i.pbi_ppid, start: i.pbi_start_tvsec * 1_000_000 + i.pbi_start_tvusec, name: String::from_utf8_lossy(&name).into_owned() })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn one(pid: u32) -> Option<One> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // "pid (name) state ppid ..."; the name may hold anything, a bracket too.
+    let (a, b) = (s.find('(')?, s.rfind(')')?);
+    let f: Vec<&str> = s[b + 1..].split_whitespace().collect();
+    Some(One { ppid: f.get(1)?.parse().ok()?, start: f.get(19)?.parse().ok()?, name: s[a + 1..b].to_string() })
+}
+
 /// The foreground process group of a pty (the shell's own group when nothing else runs).
 pub fn fg_pgrp(master_fd: i32) -> Option<u32> {
     let g = unsafe { libc::tcgetpgrp(master_fd) };
