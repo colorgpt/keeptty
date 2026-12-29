@@ -55,8 +55,23 @@ function part(name, config, fn, more = {}) {
           await sleep(80);
         }
       };
+      /** Waits until `pred` holds, and says whether it did: a slow machine may need a moment more. */
+      const soon = async (pred, ms = 4000) => {
+        for (const t0 = Date.now(); ; await sleep(40)) {
+          try {
+            if (pred()) return true;
+          } catch {}
+          if (Date.now() - t0 > ms) return false;
+        }
+      };
+      const over = () => k.json().over[0];
+      /** What is open over the panes, once `pred` holds for it (or as it is after 4 s). */
+      const shown = async (pred) => {
+        await soon(() => pred(over()));
+        return over();
+      };
       try {
-        await fn({ ...k, check, open, until, over: () => k.json().over[0], now: () => where(k.json()) });
+        await fn({ ...k, check, open, until, soon, shown, over, now: () => where(k.json()) });
       } catch (e) {
         check('no exception', false, e.stack);
       } finally {
@@ -78,7 +93,7 @@ const active = (j) => {
 const last = (s) => s.trimEnd().split('\n').at(-1);
 
 const parts = [
-  part('list', '', async ({ run, json, open, until, over, now, check, text }) => {
+  part('list', '', async ({ run, json, open, until, soon, shown, over, now, check, text }) => {
     const w = await open({ cols: 130, rows: 40 });
     const proj = path.join(HOME, 'shop-api');
     const docs = path.join(HOME, 'shop-docs');
@@ -102,7 +117,7 @@ const parts = [
     await until((s) => s.sessions[0].active === 0);
 
     await press(w, 'C-b w');
-    let o = over();
+    let o = await shown((x) => x?.rows.length === 6);
     check('Ctrl-b w lists every window of every session', o?.rows.length === 6 && o.sel === 1, JSON.stringify(o, null, 1));
     check('the agent that waits says what it asks', /● claude needs you \d+s: .*permission/.test(o.rows[2]), o.rows[2]);
     check('the others say what they do', /… claude working \d+s/.test(o.rows[3]) && /✓ claude done \d+s/.test(o.rows[5]), o.rows.join('\n'));
@@ -113,20 +128,20 @@ const parts = [
     fs.mkdirSync(OUT, { recursive: true });
     w.saveHtml(path.join(OUT, 'keys-list.html'), 'keeptty: Ctrl-b w, every window with what its agent is doing', [new RegExp(os.userInfo().username, 'i')]);
     await press(w, 'Esc ~100');
-    check('Esc closes it and changes nothing', !over() && now() === `main:0.%${j.sessions[0].windows[0].active}`);
+    check('Esc closes it and changes nothing', (await soon(() => !over())) && now() === `main:0.%${j.sessions[0].windows[0].active}`);
 
     w.proc.write('\x02');
     await sleep(60);
     w.proc.write('\x17');
     await sleep(150);
-    check('Ctrl may still be held: Ctrl-b Ctrl-w', over()?.what === 'Windows');
+    check('Ctrl may still be held: Ctrl-b Ctrl-w', await soon(() => over()?.what === 'Windows'));
     for (const c of 'needs') w.proc.write(c);
     await until((j) => j.over[0]?.typed === 'needs');
     o = over();
     check('typing narrows it', o.typed === 'needs' && o.rows.length === 1 && o.sel === 0, JSON.stringify(o));
     check('…and shows what was typed', (await w.waitFor(/windows needs▏/, 4000)), w.text().split('\n')[0]);
     await press(w, 'Enter ~150');
-    check('Enter goes there', now() === `main:1.%${w1}`, now());
+    check('Enter goes there', await soon(() => now() === `main:1.%${w1}`), now());
     check('the letters never reach a program', !/needs$/m.test(text(j.sessions[0].windows[0].active)));
 
     await press(w, 'C-b w');
@@ -134,41 +149,40 @@ const parts = [
     await until((j) => j.over[0]?.typed === 'shop two');
     check('every word counts: folder and session', over().rows.length === 1 && /^two/.test(over().rows[0]), over().rows.join('\n'));
     await press(w, 'C-w C-w ~50');
-    check('Ctrl-w takes back a word', over().typed === '', over().typed);
+    check('Ctrl-w takes back a word', await soon(() => over().typed === ''), over()?.typed);
     await press(w, 'z z z ~100');
-    check('nothing matches: it says so', over().rows.length === 0 && (await w.waitFor(/nothing matches/, 4000)));
+    check('nothing matches: it says so', (await soon(() => over().rows.length === 0)) && (await w.waitFor(/nothing matches/, 4000)));
     await press(w, 'Enter BSpace BSpace BSpace ~50 t w o ~50 Enter ~150');
-    check('a window of another session: that session shows', now() === `two:0.%${other}`, now());
+    check('a window of another session: that session shows', await soon(() => now() === `two:0.%${other}`), now());
 
     await press(w, 'C-b w');
     w.proc.write('\x1b[200~needs\nyou\x1b[201~');
-    await sleep(150);
-    check('pasted text narrows too', over().typed === 'needs you' && over().rows.length === 1, JSON.stringify(over()));
+    check('pasted text narrows too', await soon(() => over().typed === 'needs you' && over().rows.length === 1), JSON.stringify(over()));
     await press(w, 'Esc ~100');
+    await soon(() => !over());
     check('…and never reaches the pane', !/needs you/.test(text(other)), text(other));
 
     await press(w, 'C-b w Up Up');
-    o = over();
+    o = await shown((x) => /^2: .*claude working/.test(x?.rows[x.sel]));
     const at = o.rows[o.sel];
     // A window above the chosen one closes by itself.
     run('kill-pane', '-t', `%${w1}`);
-    await sleep(250);
-    o = over();
+    o = await shown((x) => x?.rows.length === 5);
     check('a window closes while the list is open: the choice stays on its line', /^2: .*claude working/.test(at) && o.rows.length === 5 && /^1: .*claude working/.test(o.rows[o.sel]), `${at}\n${o.rows.join('\n')} sel ${o.sel}`);
     await press(w, 'Home Down Down C-x ~100');
     check('Ctrl-x asks before it closes a window', (await w.waitFor(/close window 1:.*\? \(claude is running\) \(y\/n\)/, 4000)), last(w.text()));
     await press(w, 'n ~50');
     check('…n keeps it', over()?.rows.length === 5);
     await press(w, 'C-x y ~250');
-    check('…y closes it, and the list stays open', over()?.rows.length === 4 && !json().panes[w2], JSON.stringify(over()));
+    check('…y closes it, and the list stays open', await soon(() => over()?.rows.length === 4 && !json().panes[w2]), JSON.stringify(over()));
     await press(w, 'Esc ~50');
 
     // Panes, and the mouse.
     await press(w, 'C-b % ~200 C-b w ~50 Right ~50');
-    o = over();
+    o = await shown((x) => x?.rows.length === 6);
     check('→ shows the panes of a window', o.rows.length === 6 && /0: /.test(o.rows[4]), o.rows.join('\n'));
     await press(w, 'Down Enter ~150');
-    check('…and Enter goes to one', now() === `two:0.%${other}`, now());
+    check('…and Enter goes to one', await soon(() => !over() && now() === `two:0.%${other}`), now());
     // How long it takes to show, ten times over a few seconds: nothing may hold the server up.
     const listed = () => /windows type to narrow[\s\S]*0: zsh/.test(w.text());
     const took = [];
@@ -187,19 +201,17 @@ const parts = [
     check('the list shows at once', Math.max(...took) < 1000 && took.sort((a, b) => a - b)[4] < 150, `${took.join(' ')} ms\n${w.text()}`);
     const line = w.text().split('\n').findIndex((l) => /0: zsh/.test(l));
     w.proc.write(`\x1b[<0;20;${line + 1}M\x1b[<0;20;${line + 1}m`);
-    await sleep(150);
-    check('a click chooses a line', over()?.sel === 1, `line ${line} ${JSON.stringify(over())}\n${w.text()}`);
+    check('a click chooses a line', await soon(() => over()?.sel === 1), `line ${line} ${JSON.stringify(over())}\n${w.text()}`);
     w.proc.write(`\x1b[<0;20;${line + 1}M\x1b[<0;20;${line + 1}m`);
-    await sleep(200);
-    check('a click on the chosen line goes there', !over() && now().startsWith('main:0'), now());
+    check('a click on the chosen line goes there', await soon(() => !over() && now().startsWith('main:0')), now());
 
     await press(w, 'C-b f ~50 "tidy the" Enter ~200');
-    o = over();
+    o = await shown((x) => x?.rows.length === 1);
     check('Ctrl-b f finds a window by the text on its screen', o?.rows.length === 1 && /two/.test(o.rows[0]), JSON.stringify(o));
     await press(w, 'Enter ~150');
-    check('…and goes there', now().startsWith('two:0'), now());
+    check('…and goes there', await soon(() => now().startsWith('two:0')), now());
     await press(w, 'C-b f ~50 "no such text at all" Enter ~200');
-    check('…or says that there is none', !over() && (await w.waitFor(/no window has/, 4000)), last(w.text()));
+    check('…or says that there is none', (await w.waitFor(/no window has/, 4000)) && !over(), last(w.text()));
 
     w.proc.resize(44, 9);
     w.term.resize(44, 9);
@@ -210,23 +222,27 @@ const parts = [
     check('a tiny window can do it all', !w.exited && json().clients === 1);
   }),
 
-  part('help', '', async ({ open, over, check, now, run, json }) => {
+  part('help', '', async ({ open, soon, shown, over, check, now, run, json }) => {
     const w = await open();
     await press(w, 'C-b ? ~50');
-    const all = over();
+    const all = await shown((x) => x?.kind === 'text');
     check('Ctrl-b ? lists every key', all?.kind === 'text' && all.lines > 60, JSON.stringify(all));
     check('…under headings', (await w.waitFor(/Agents/, 4000)) && (await w.waitFor(/Windows/, 4000)), w.text());
     w.saveHtml(path.join(OUT, 'keys-help.html'), 'keeptty: Ctrl-b ?, every key');
     await press(w, 'NPage ~50');
-    check('…and scrolls', over().top > 10);
+    check('…and scrolls', await soon(() => over().top > 10));
     await press(w, 's p l i t ~50');
-    check('typing narrows it', over().typed === 'split' && over().lines < 5 && (await w.waitFor(/side by side/, 4000)), w.text());
+    check('typing narrows it', (await soon(() => over().typed === 'split' && over().lines < 5)) && (await w.waitFor(/side by side/, 4000)), w.text());
     await press(w, 'Esc ~50');
-    check('Esc closes it', !over());
-    await press(w, 'C-b ? ~50 q ~50');
-    check('q too', !over());
-    await press(w, 'C-b ? ~50 C-b c ~200');
-    check('Ctrl-b works while it is open', !over() && json().sessions[0].windows.length === 2);
+    check('Esc closes it', await soon(() => !over()));
+    await press(w, 'C-b ? ~50');
+    await soon(over);
+    await press(w, 'q ~50');
+    check('q too', await soon(() => !over()));
+    await press(w, 'C-b ? ~50');
+    await soon(over);
+    await press(w, 'C-b c ~200');
+    check('Ctrl-b works while it is open', await soon(() => !over() && json().sessions[0].windows.length === 2));
     await press(w, 'C-b M-9 ~50');
     check('an unknown key says so', (await w.waitFor(/unknown key after C-b/, 4000)), last(w.text()));
     await press(w, 'C-b S-Up ~50');
@@ -234,17 +250,17 @@ const parts = [
     await press(w, 'C-b i ~50');
     check('Ctrl-b i says where you are', (await w.waitFor(/\[main\] 1:zsh, current pane 0 - \(\d\d:\d\d \d\d-\w+-\d\d\)/, 4000)), last(w.text()));
     await press(w, 'C-b ~ ~50'.replace(' ~ ', ' \u007e '));
-    check('Ctrl-b ~ lists what it told you', over()?.title === 'messages, newest first' && over().lines >= 3, JSON.stringify(over()));
+    check('Ctrl-b ~ lists what it told you', await soon(() => over()?.title === 'messages, newest first' && over().lines >= 3), JSON.stringify(over()));
     await press(w, 'Esc');
     check('the list goes to nobody else', !/unknown/.test(run('capture', '-t', now().split('.')[1])));
   }),
 
-  part('command line', '', async ({ open, over, check, json, now, text, run }) => {
+  part('command line', '', async ({ open, soon, over, check, json, now, text, run }) => {
     const w = await open();
     await press(w, 'C-b : s p l Tab ~50');
     check('Tab completes', (await w.waitFor(/:split-window ▏/, 4000)), last(w.text()));
     await press(w, '- h Enter ~250');
-    check('Enter runs it', json().sessions[0].windows[0].panes.length === 2);
+    check('Enter runs it', await soon(() => json().sessions[0].windows[0].panes.length === 2));
     await press(w, 'C-b : Up ~50');
     check('↑ brings back the last one', (await w.waitFor(/:split-window -h▏/, 4000)), last(w.text()));
     await press(w, 'Left Left BSpace ~50 Esc');
@@ -257,7 +273,7 @@ const parts = [
     await press(w, 'C-b : "set -g status off" Enter ~50');
     check('an option that does nothing says so', (await w.waitFor(/no `status` option/, 4000)), last(w.text()));
     await press(w, 'C-b : "list-panes" Enter ~50');
-    check('a longer answer opens a box', over()?.kind === 'text' && over().lines === 2, JSON.stringify(over()));
+    check('a longer answer opens a box', await soon(() => over()?.kind === 'text' && over().lines === 2), JSON.stringify(over()));
     await press(w, 'Esc C-b : "inbox" Enter ~50');
     check("the keeptty command's commands work too", (await w.waitFor(/No agent is waiting/, 4000)), last(w.text()));
     await press(w, 'C-b : "kill-server" Enter ~50');
@@ -269,22 +285,22 @@ const parts = [
     await sleep(100);
     check('a pasted line break is not Enter', (await w.waitFor(/:rename-window a b▏/, 4000)), last(w.text()));
     await press(w, 'Enter ~100');
-    check('…it waits for yours', json().sessions[0].windows[0].name === 'a', JSON.stringify(json().sessions[0].windows[0].name));
+    check('…it waits for yours', await soon(() => json().sessions[0].windows[0].name === 'a'), JSON.stringify(json().sessions[0].windows[0].name));
     await press(w, 'C-b , C-u Enter ~50');
-    check('an empty name goes back to the automatic one', json().sessions[0].windows[0].name === 'zsh');
+    check('an empty name goes back to the automatic one', await soon(() => json().sessions[0].windows[0].name === 'zsh'));
     const id = now().split('%')[1];
     check('nothing typed there reached the shell', !/split|frob|rename/.test(text(id)), text(id));
     await press(w, 'C-b $ C-u "a.b:c" Enter ~100');
-    check('a session name keeps clear of tmux targets', json().sessions[0].name === 'a_b_c', json().sessions[0].name);
+    check('a session name keeps clear of tmux targets', await soon(() => json().sessions[0].name === 'a_b_c'), json().sessions[0].name);
     await press(w, 'C-b : "new-window -c ~/ ; rename-window here" Enter ~300');
-    check('~/ is your home folder', json().sessions[0].windows[1].name === 'here' && json().panes[json().sessions[0].windows[1].active].cwd.replace(/\/$/, '') === HOME);
+    check('~/ is your home folder', await soon(() => json().sessions[0].windows[1].name === 'here' && json().panes[json().sessions[0].windows[1].active].cwd.replace(/\/$/, '') === HOME));
     check('no key press got lost', run('ls').includes('2 windows'));
   }),
 
-  part('menus', '', async ({ open, over, check, json, until }) => {
+  part('menus', '', async ({ open, soon, shown, over, check, json, until }) => {
     const w = await open();
     await press(w, 'C-b % ~150 C-b c C-b c ~200 C-b 0 C-b < ~50');
-    let o = over();
+    let o = await shown((x) => x?.kind === 'menu');
     check('Ctrl-b < is a menu for the window', o?.kind === 'menu' && o.items.includes('move it to the right') && (await w.waitFor(/rename it/, 4000)), JSON.stringify(o));
     const first = o.sel;
     await press(w, 'Down Up ~50');
@@ -292,19 +308,18 @@ const parts = [
     await press(w, 'X ~50');
     check('closing asks first', (await w.waitFor(/close window 0:zsh\? \(2 panes\) \(y\/n\)/, 4000)), last(w.text()));
     await press(w, 'n C-b > ~50');
-    o = over();
+    o = await shown((x) => x?.kind === 'menu' && x.items.includes('fill the window'));
     check('Ctrl-b > is a menu for the pane', o?.kind === 'menu' && o.items.includes('fill the window'), JSON.stringify(o));
     w.saveHtml(path.join(OUT, 'keys-menu.html'), 'keeptty: Ctrl-b >, a menu for the pane');
     await w.waitFor(/fill the window/, 4000);
     const y = w.text().split('\n').findIndex((l) => /fill the window/.test(l));
     const x = w.text().split('\n')[y].indexOf('fill');
     w.proc.write(`\x1b[<0;${x + 1};${y + 1}M\x1b[<0;${x + 1};${y + 1}m`);
-    await sleep(150);
-    check('a click runs a line', json().sessions[0].windows[0].zoomed && !over());
+    check('a click runs a line', await soon(() => json().sessions[0].windows[0].zoomed && !over()));
     await press(w, 'C-b z C-b > ~50');
+    await soon(over);
     w.proc.write('\x1b[<0;2;2M\x1b[<0;2;2m');
-    await sleep(100);
-    check('a click beside it closes it', !over());
+    check('a click beside it closes it', await soon(() => !over()));
 
     const id = active(json());
     const pid = json().panes[id].shell_pid;
@@ -316,10 +331,10 @@ const parts = [
     w.proc.write('echo it-works\r');
     check('…that works', await w.waitFor(/^.*it-works[\s\S]*it-works/m, 4000), w.text());
     await press(w, 'C-b q ~50');
-    check('Ctrl-b q shows the numbers', over()?.kind === 'numbers');
-    await sleep(1300);
-    check('…for a second', !over());
+    check('Ctrl-b q shows the numbers', await soon(() => over()?.kind === 'numbers'));
+    check('…for a second', await soon(() => !over()));
     await press(w, 'C-b q ~50');
+    await soon(over);
     w.proc.write('echo passed-on\r');
     check('…and any other key goes to the program', await w.waitFor(/passed-on/, 2000));
   }),
@@ -360,39 +375,39 @@ const parts = [
     }
   }),
 
-  part('two windows', '', async ({ open, check, json, until }) => {
+  part('two windows', '', async ({ open, soon, shown, check, json, until }) => {
     const w1 = await open();
     const w2 = await open({ args: ['attach', '-t', 'other'] });
     await until((j) => j.clients === 2);
     await press(w1, 'C-b w ~50');
-    check('a list opens only where you asked', json().over.length === 1 && (await w1.waitFor(/ windows type to narrow/, 4000)) && !/windows/.test(w2.text().split('\n')[0]));
+    check('a list opens only where you asked', (await soon(() => json().over.length === 1)) && (await w1.waitFor(/ windows type to narrow/, 4000)) && !/windows/.test(w2.text().split('\n')[0]));
     await press(w1, 'Esc C-b D ~50');
-    let o = json().over[0];
+    const o = await shown((x) => x?.what === 'Clients' && x.rows.length === 2);
     check('Ctrl-b D lists the terminals attached', o.what === 'Clients' && o.rows.length === 2 && /\(this one\)/.test(o.rows[0]) && /(ttys?|pts\/)\d+/.test(o.rows[0]), JSON.stringify(o));
     await press(w1, 'Esc C-b ) ~150');
-    let j = json();
+    let j = await until((s) => s.attached.filter((x) => x === 'other').length === 2);
     check('Ctrl-b ) moves only this window', j.attached.filter((s) => s === 'other').length === 2, j.attached.join(' '));
     await press(w1, 'C-b L ~150');
-    j = json();
+    j = await until((s) => s.attached.includes('main') && s.attached.includes('other'));
     check('Ctrl-b L goes back', j.attached.includes('main') && j.attached.includes('other'), j.attached.join(' '));
     await press(w1, 'C-b D ~50 Down Enter');
-    check('Enter in the list detaches the other one', (await w2.waitFor(/detached/, 3000)) && !w1.exited && json().clients === 1);
+    check('Enter in the list detaches the other one', (await w2.waitFor(/detached/, 3000)) && !w1.exited && (await soon(() => json().clients === 1)));
     await press(w1, 'C-b d');
-    check('Ctrl-b d detaches this one', (await w1.waitFor(/detached/, 3000)) && json().clients === 0 && json().sessions.length === 2);
+    check('Ctrl-b d detaches this one', (await w1.waitFor(/detached/, 3000)) && (await soon(() => json().clients === 0)) && json().sessions.length === 2);
   }),
 
-  part('settings', '[bind]\nv = "split-window -h"\nC-Up = "new-window"\nx = ""\nN = "new-window -c {home}"\n'.replace('{home}', HOME), async ({ env, open, check, json, over, until }) => {
+  part('settings', '[bind]\nv = "split-window -h"\nC-Up = "new-window"\nx = ""\nN = "new-window -c {home}"\n'.replace('{home}', HOME), async ({ env, open, soon, check, json, over, until }) => {
     const w = await open();
     await press(w, 'C-b v ~200');
-    check('[bind] takes tmux commands', json().sessions[0].windows[0].panes.length === 2 && json().sessions[0].windows[0].rects[1][1] > 10);
+    check('[bind] takes tmux commands', await soon(() => json().sessions[0].windows[0].panes.length === 2 && json().sessions[0].windows[0].rects[1][1] > 10));
     await press(w, 'C-b C-Up ~200 C-b N ~200');
-    check('…and any key', json().sessions[0].windows.length === 3);
+    check('…and any key', await soon(() => json().sessions[0].windows.length === 3));
     await press(w, 'C-b x ~50 y ~100');
     check('"" makes a key do nothing', json().sessions[0].windows.length === 3 && !/y\/n/.test(w.text()));
     await press(w, 'C-b ? ~50');
     check('your keys are in the help', (await w.waitFor(/Yours \(config\.toml\)[\s\S]*split-window -h/, 4000)), w.text());
     await press(w, 'Esc C-b t ~100 q ~50');
-    check("keeptty's keys: Ctrl-b t is time travel", !over());
+    check("keeptty's keys: Ctrl-b t is time travel", await soon(() => !over()));
     // The editor: first a mistake, then a good file.
     await press(w, 'C-b C');
     const back = await w.waitFor(/Enter: back to the file/, 5000);
@@ -401,21 +416,21 @@ const parts = [
     const j = await until((s) => s.sessions[0].windows.length === 3);
     check('…fixed, the window closes by itself', j.sessions[0].windows.length === 3 && fs.readFileSync(env.KEEPTTY_CONFIG, 'utf8').includes('tmux_keys = true'), w.text());
     await press(w, 'C-b t ~50');
-    check('…and the settings work at once: Ctrl-b t is the clock', over()?.kind === 'clock', JSON.stringify(over()));
+    check('…and the settings work at once: Ctrl-b t is the clock', await soon(() => over()?.kind === 'clock'), JSON.stringify(over()));
     await press(w, 'Esc C-b / c ~50');
     check('Ctrl-b / says what a key does', (await w.waitFor(/c: new window \(new-window\)/, 4000)), last(w.text()));
     await press(w, 'C-b T ~100');
-    check('time travel is still there, on T', Object.values(json().panes).some((p) => p.travel_at), last(w.text()));
+    check('time travel is still there, on T', await soon(() => Object.values(json().panes).some((p) => p.travel_at)), last(w.text()));
     await press(w, 'q C-b F ~50');
     check('…and search on F', (await w.waitFor(/search all history/, 4000)), last(w.text()));
     await press(w, 'Esc C-b w ~50 / z s h ~50');
-    check('in the list, / starts narrowing', over()?.typed === 'zsh', JSON.stringify(over()));
+    check('in the list, / starts narrowing', await soon(() => over()?.typed === 'zsh'), JSON.stringify(over()));
     await press(w, 'Esc C-b g ~50');
     check('g goes to the waiting agent', (await w.waitFor(/no agent is waiting/, 4000)), last(w.text()));
     w.saveHtml(path.join(OUT, 'keys-settings.html'), 'keeptty with tmux_keys = true');
   }, { EDITOR: path.join(T, 'editor') }),
 
-  part('terminals', '', async ({ open, over, check, json, run, until, text }) => {
+  part('terminals', '', async ({ open, soon, over, check, json, run, until, text }) => {
     const w = await open();
     const id = active(json());
     // A program that asks for key releases: they must not cancel the prefix or the list.
@@ -425,15 +440,17 @@ const parts = [
       w.proc.write(t);
       await sleep(40);
     }
+    await soon(over);
     await sleep(100);
     check('letting a key go changes nothing', over()?.kind === 'list' && over().typed === '', JSON.stringify(over()));
     w.proc.write('\x1b[1;1:1A');
     w.proc.write('\x1b[1;1:3A');
+    await soon(() => over()?.sel === 0);
     await sleep(80);
     check('…nor in the list', over()?.sel === 0, JSON.stringify(over()));
     await press(w, 'Esc ~100');
     w.proc.write('\x1b[97;1:3u');
-    await sleep(200);
+    await soon(() => /97;1:3u/.test(text(id)));
     check('the program still gets its own', /97;1:3u/.test(text(id)) && !/119/.test(text(id)), text(id));
     run('send', '-t', `%${id}`, 'C-c');
     await until((j) => !j.panes[id].fg);
@@ -445,15 +462,16 @@ const parts = [
     await w.waitFor(/\nfrom-the-mouse/, 3000);
     const y = w.text().split('\n').findIndex((l) => /^from-the-mouse/.test(l)) + 1;
     w.proc.write(`\x1b[<0;1;${y}M\x1b[<32;8;${y}M\x1b[<32;14;${y}M\x1b[<0;14;${y}m`);
-    await sleep(200);
-    check('text copied with the mouse can be pasted with Ctrl-b ]', (await press(w, 'C-b ] ~150'), /\$ from-the-mouse$/m.test(text(id))), text(id));
+    await until((j) => j.buffers.length === 1);
+    await press(w, 'C-b ] ~150');
+    check('text copied with the mouse can be pasted with Ctrl-b ]', await soon(() => /\$ from-the-mouse$/m.test(text(id))), text(id));
     await press(w, 'C-u');
     run('send', '-t', `%${id}`, `printf '\\033]52;c;${Buffer.from('from-a-program').toString('base64')}\\007'`, 'Enter');
     await until((j) => j.buffers.length === 2);
     await press(w, 'C-b = ~50');
-    check('what a program copied is in the list', /from-a-program/.test(over()?.rows[0]) && /from-the-mouse/.test(over().rows[1]), JSON.stringify(over()));
+    check('what a program copied is in the list', await soon(() => /from-a-program/.test(over()?.rows[0]) && /from-the-mouse/.test(over().rows[1])), JSON.stringify(over()));
     await press(w, 'DC ~50');
-    check('Del forgets one', over()?.rows.length === 1 && json().buffers.length === 1);
+    check('Del forgets one', await soon(() => over()?.rows.length === 1 && json().buffers.length === 1));
     await press(w, 'Esc');
 
     // Bells.
@@ -461,9 +479,9 @@ const parts = [
     run('send', '-t', `%${id}`, `printf '\\a'`, 'Enter');
     check('a window that rings gets a mark', await w.waitFor(/0:zsh!/, 3000), last(w.text()));
     await press(w, 'C-b w ~50');
-    check('…in the list too', /0: zsh!/.test(over()?.rows[1]), JSON.stringify(over()));
+    check('…in the list too', await soon(() => /0: zsh!/.test(over()?.rows[1])), JSON.stringify(over()));
     await press(w, 'Esc C-b M-n ~100');
-    check('…until you go there', !json().sessions[0].windows[0].bell && json().sessions[0].active === 0 && !/0:zsh!/.test(w.text()));
+    check('…until you go there', await soon(() => !json().sessions[0].windows[0].bell && json().sessions[0].active === 0 && !/0:zsh!/.test(w.text())));
     await press(w, 'C-b M-n ~50');
     check('nothing else rings: it says so', (await w.waitFor(/no other window is waiting/, 4000)), last(w.text()));
   }),
