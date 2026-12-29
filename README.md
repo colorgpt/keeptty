@@ -14,7 +14,7 @@ keeptty is a terminal multiplexer for Claude Code, Codex, Gemini CLI, aider and 
 - **It remembers.** 30 days of every pane, encrypted on disk. `keeptty search` finds text across all panes and agent conversations; `Ctrl-b t` scrubs a pane's past like a video.
 - **Agents never hold your real API keys** (Keyless): they get stand-ins, and a local relay swaps in the real key only for the host it belongs to.
 
-> Status: early (v0.2, [what changed](CHANGELOG.md)). macOS is the main platform and the best tested. Linux passes the same test suites in CI; treat it as a preview. Windows isn't supported.
+> Status: early (v0.3, [what changed](CHANGELOG.md)). macOS is the main platform and the best tested. Linux passes the same test suites in CI; treat it as a preview. Windows isn't supported.
 
 ## Install
 
