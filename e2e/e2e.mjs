@@ -14,6 +14,7 @@
 //  7. kill -9 of the daemon, then restore: layout, folders, full scrollback with colors,
 //     Claude resumed with the same conversation id and flags, prompt not re-sent,
 //     and the background work that was lost is listed
+//     (and a Claude nobody wrote to has nothing to resume: it starts as a new one)
 //  8. output printed just before a kill -9 survives (the journal)
 import fs from 'node:fs';
 import os from 'node:os';
@@ -221,6 +222,73 @@ try {
   check('keeptty tracks the resumed conversation', s.panes[p2].agent?.session_id === oldId, s.panes[p2].agent?.id_source);
   await w.settle(600, 4000);
   w.saveHtml(path.join(OUT, '03-restored.html'), 'keeptty (Rust) after kill -9 of the daemon: layout, folders, colored scrollback and the Claude conversation are back', REDACT);
+
+  // ---- 7b. restore a Claude that nobody wrote to: it has no conversation to resume ----
+  // Claude's folder is somewhere else here, and only the shell's own settings say so.
+  {
+    const z = path.join(T, 'zdot-moved');
+    fs.mkdirSync(z, { recursive: true });
+    fs.writeFileSync(path.join(z, '.zshrc'), `${fs.readFileSync(path.join(HOME, '.zshrc'), 'utf8')}export CLAUDE_CONFIG_DIR="${path.join(T, 'claude moved')}"\n`);
+    const e3 = { ...env, ZDOTDIR: z, KEEPTTY_HOME: path.join(T, 'silent') };
+    const k3 = (...args) => execFileSync(BIN, args, { env: e3, encoding: 'utf8', timeout: 10000 }).trim();
+    const panes3 = () => JSON.parse(k3('json')).panes;
+    const until = async (f, ms = 10000) => {
+      for (const t0 = Date.now(); Date.now() - t0 < ms; await sleep(150)) try { if (f()) return true; } catch {}
+      return false;
+    };
+    const open3 = (extra = {}) => openWindow({ cols: 150, rows: 42, env: { ...e3, ...extra }, cwd: PROJ, command: BIN, args: ['attach'] });
+    const crash = async (win3) => {
+      await sleep(2600); // it saves what it knows every 2 seconds
+      process.kill(Number(fs.readFileSync(path.join(e3.KEEPTTY_HOME, 'keepttyd.pid'), 'utf8')), 'SIGKILL');
+      await win3.waitFor(/lost the connection/, 3000);
+      win3.kill();
+    };
+    let w3 = open3();
+    await w3.waitFor(/\$ /);
+    type(w3, `${CB}%`);
+    await until(() => Object.keys(panes3()).length === 2);
+    type(w3, `${CB}"`);
+    await until(() => Object.keys(panes3()).length === 3);
+    const ids = Object.keys(panes3()).sort((a, b) => a - b);
+    const ready = () => Object.values(panes3()).every((p) => p.agent?.explicit && p.agent.pid); // both the hook and the process
+    const cmds = ['FAKE_CLAUDE=silent claude --model opus', 'FAKE_CLAUDE=settings claude --model haiku', 'claude --model sonnet'];
+    ids.forEach((id, i) => k3('send', '-t', `%${id}`, cmds[i], 'Enter'));
+    await until(ready);
+    const was = ids.map((id) => panes3()[id].agent?.session_id);
+    const last = (id) => k3('capture', '-t', `%${id}`).split('keeptty restored this pane').at(-1).replace(/\s*\n\s*/g, ' ');
+    await crash(w3);
+    // Twice: the first time nothing starts on its own.
+    w3 = open3({ KEEPTTY_RESUME: '0' });
+    await w3.waitFor(/keeptty restored this pane/, 10000);
+    const offer = last(ids[0]);
+    check('a Claude nobody wrote to is offered as a new start', /claude was running, with no messages yet · press Ctrl-b r to start it again/.test(offer), offer.slice(0, 160));
+    await crash(w3);
+    w3 = open3();
+    await until(() => ids.every((id) => /fake claude args/.test(last(id))));
+    const [silent, settingsOnly, spoken] = ids.map(last);
+    check('it starts as a new Claude with its flags, instead of quitting',
+      /new conversation/.test(silent) && /--session-id [0-9a-f-]{36} --model opus/.test(silent) && !/--resume|No conversation found/.test(silent), silent.replace(/--settings \S+/, '--settings …').slice(0, 200));
+    check('so does one whose file has no message in it', /new conversation/.test(settingsOnly) && /--model haiku/.test(settingsOnly) && !/--resume|No conversation found/.test(settingsOnly));
+    check("a conversation saved outside ~/.claude still resumes", spoken.includes(`resumed conversation ${was[2]}`) && /--model sonnet/.test(spoken), spoken.replace(/--settings \S+/, '--settings …').slice(0, 200));
+    check('all three keep running', await until(ready));
+    // The same after `keeptty upgrade`, which hands every running program to a new server.
+    k3('send', '-t', `%${ids[0]}`, 'C-c');
+    await until(() => !panes3()[ids[0]].agent);
+    k3('send', '-t', `%${ids[0]}`, 'clear; FAKE_CLAUDE=silent claude --model opus', 'Enter');
+    await until(ready);
+    const next = path.join(T, 'keeptty-next');
+    fs.copyFileSync(BIN, next);
+    fs.chmodSync(next, 0o755);
+    k3('upgrade', '--to', next);
+    await crash(w3);
+    w3 = open3();
+    await until(() => ids.every((id) => /fake claude args/.test(last(id))));
+    const [after, , kept] = ids.map(last);
+    check('the same after an upgrade: the unused Claude starts as a new one, the conversation resumes',
+      /starting claude as a new one/.test(after) && /new conversation/.test(after) && kept.includes(`resumed conversation ${was[2]}`), after.replace(/--settings \S+/, '--settings …').slice(0, 200));
+    w3.kill();
+    try { k3('kill-server'); } catch {}
+  }
 
   // ---- kitty keyboard keys are translated for programs that didn't ask for them ----
   keeptty('select', '-t', `%${p3}`);

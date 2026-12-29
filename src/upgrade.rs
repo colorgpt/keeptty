@@ -348,6 +348,7 @@ impl Server {
         p.resume = sp.resume.clone();
         p.rerun = h.rerun.clone();
         p.restored = sp.fg.clone().filter(|_| h.fg.is_none()).map(|f| (f, sp.resume.clone()));
+        p.undo.transcript = sp.fg.as_ref().and_then(|f| f.transcript.clone());
         if !sp.uid.is_empty() {
             p.uid = sp.uid.clone();
         }

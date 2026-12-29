@@ -416,6 +416,16 @@ pub struct SavedFg {
     pub id_source: Option<String>,
     pub children: Vec<String>,
     pub state: Option<crate::agent::State>,
+    /// The agent reported its state itself (Claude's hooks do). Not known before 0.3.3: "yes".
+    #[serde(default = "yes")]
+    pub explicit: bool,
+    /// Where Claude's hooks said it saves this conversation.
+    #[serde(default)]
+    pub transcript: Option<PathBuf>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {

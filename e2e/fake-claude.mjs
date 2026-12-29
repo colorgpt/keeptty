@@ -2,7 +2,10 @@
 // A stand-in for Claude Code in tests (no API calls, $0). It behaves like the real one
 // where keeptty cares:
 // - takes --session-id / --resume / --settings / --model;
-// - writes a transcript to $HOME/.claude/projects/<folder>/<id>.jsonl;
+// - writes a transcript to $HOME/.claude/projects/<folder>/<id>.jsonl (or under
+//   $CLAUDE_CONFIG_DIR), and quits if it should resume one that has no message in it;
+// - FAKE_CLAUDE=silent: nobody has written to it yet, so it saves nothing. "settings": it
+//   saves a file, but without a message;
 // - runs the hook commands from --settings (SessionStart, Notification, Stop, ...) with
 //   the same JSON on stdin that Claude Code sends.
 // Typing a line into it triggers events: "ask" (permission prompt), "work", "done",
@@ -31,7 +34,7 @@ const id = resumed || val('--session-id') || crypto.randomUUID();
 const settings = val('--settings');
 const cwd = process.cwd();
 const slug = cwd.replace(/[^A-Za-z0-9]/g, '-');
-const dir = path.join(os.homedir(), '.claude', 'projects', slug);
+const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects', slug);
 fs.mkdirSync(dir, { recursive: true });
 const transcript = path.join(dir, `${id}.jsonl`);
 
@@ -46,8 +49,14 @@ function hook(event, extra = {}) {
   }
 }
 
-const line = (o) => fs.appendFileSync(transcript, JSON.stringify(o) + '\n');
+const quiet = process.env.FAKE_CLAUDE;
+const line = (o) => quiet || fs.appendFileSync(transcript, JSON.stringify(o) + '\n');
 console.log(`fake claude args: ${argv.join(' ')}`);
+if (resumed && !(fs.existsSync(transcript) && /"type":"(user|assistant)"/.test(fs.readFileSync(transcript, 'utf8')))) {
+  console.log(`No conversation found with session ID: ${id}`);
+  process.exit(1);
+}
+if (quiet === 'settings') fs.writeFileSync(transcript, `${JSON.stringify({ type: 'permission-mode', permissionMode: 'default', sessionId: id })}\n`);
 console.log(resumed ? `resumed conversation ${id}` : `new conversation ${id}`);
 if (!resumed) {
   const meta = { sessionId: id, cwd, timestamp: new Date().toISOString() };

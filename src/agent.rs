@@ -8,12 +8,15 @@
 //! 4. a guess: the newest transcript in `~/.claude/projects/<folder>/` since the agent started.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::persist::SavedFg;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -178,9 +181,50 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
+/// Was this a Claude nobody had written to yet? It saves its conversation with the first
+/// message, not when it starts, and quits if told to resume one without any.
+/// A real conversation must never be taken for an empty one, so every doubt is a no.
+pub fn claude_unused(fg: &SavedFg) -> bool {
+    let mut roots = vec![crate::transcripts::claude_root()];
+    if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        roots.push(PathBuf::from(d).join("projects"));
+    }
+    unused_in(fg, &roots)
+}
+
+fn unused_in(fg: &SavedFg, roots: &[PathBuf]) -> bool {
+    let Some(id) = fg.session_id.as_deref().filter(|_| fg.agent.as_deref() == Some("claude")) else { return false };
+    // Its hooks say where the file is. Only that is right if the pane's shell sets
+    // CLAUDE_CONFIG_DIR, so without it "not found" proves nothing, except for a new
+    // conversation whose Claude hasn't got as far as its first hook.
+    let known = fg.transcript.is_some() || (!fg.explicit && fg.args.contains(&format!("--session-id {id}")));
+    known && !saved_in(id, fg.transcript.as_deref(), roots)
+}
+
+/// Is there a file of conversation `id` with a message in it?
+fn saved_in(id: &str, transcript: Option<&Path>, roots: &[PathBuf]) -> bool {
+    let missing = |e: std::io::Error| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+    let has_message = |f: &Path| match std::fs::File::open(f) {
+        Ok(f) => BufReader::new(f).split(b'\n').any(|l| {
+            l.map_or(true, |l| {
+                let l = String::from_utf8_lossy(&l);
+                l.contains("\"user\"") || l.contains("\"assistant\"")
+            })
+        }),
+        Err(e) => !missing(e),
+    };
+    let name = format!("{id}.jsonl");
+    transcript.is_some_and(has_message)
+        || roots.iter().any(|r| match std::fs::read_dir(r) {
+            Ok(rd) => rd.flatten().any(|d| has_message(&d.path().join(&name))),
+            Err(e) => !missing(e),
+        })
+}
+
 /// The command that brings an agent back, keeping its important flags. A first prompt
-/// given on the command line is never re-sent.
-pub fn resume_command(kind: &str, args: &str, session_id: Option<&str>) -> Option<String> {
+/// given on the command line is never re-sent. `fresh`: its conversation has no message
+/// yet, so there is nothing to resume and it starts as a new one.
+pub fn resume_command(kind: &str, args: &str, session_id: Option<&str>, fresh: bool) -> Option<String> {
     match kind {
         "claude" => {
             let toks: Vec<&str> = args.split_whitespace().collect();
@@ -215,6 +259,7 @@ pub fn resume_command(kind: &str, args: &str, session_id: Option<&str>) -> Optio
                 i += 1;
             }
             Some(match session_id {
+                _ if fresh => format!("claude{kept}"),
                 Some(id) => format!("claude --resume {id}{kept}"),
                 None => format!("claude --continue{kept}"),
             })
@@ -382,15 +427,71 @@ mod tests {
         let a = "/x/claude --settings /h.json --session-id 0b6a5c8e-1b2c-4d3e-8f90-123456789abc --model opus fix the bug";
         assert_eq!(flag_session_id(a).as_deref(), Some("0b6a5c8e-1b2c-4d3e-8f90-123456789abc"));
         assert_eq!(
-            resume_command("claude", a, flag_session_id(a).as_deref()).unwrap(),
+            resume_command("claude", a, flag_session_id(a).as_deref(), false).unwrap(),
             "claude --resume 0b6a5c8e-1b2c-4d3e-8f90-123456789abc --model opus"
         );
+        assert_eq!(resume_command("claude", a, flag_session_id(a).as_deref(), true).unwrap(), "claude --model opus");
+    }
+
+    #[test]
+    fn only_a_conversation_with_a_message_can_be_resumed() {
+        let id = "0b6a5c8e-1b2c-4d3e-8f90-123456789abc";
+        let t = std::env::temp_dir().join(format!("keeptty-saved-{}", std::process::id()));
+        let (root, moved) = (t.join("projects"), t.join("moved"));
+        let file = root.join("-x-proj").join(format!("{id}.jsonl"));
+        let elsewhere = moved.join(format!("{id}.jsonl"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(root.join("a file, not a folder"), "").unwrap();
+        let roots = [root.clone(), t.join("no such folder")];
+        let saved = |hook: Option<&Path>| saved_in(id, hook, &roots);
+
+        assert!(!saved(None), "no file");
+        assert!(!saved(Some(&elsewhere)), "the hook named a file that was never written");
+        std::fs::write(&file, "").unwrap();
+        assert!(!saved(None), "an empty file");
+        std::fs::write(&file, "{\"type\":\"permission-mode\",\"permissionMode\":\"default\"}\n").unwrap();
+        assert!(!saved(None), "settings, but no message");
+        std::fs::write(&elsewhere, "{\"type\":\"mode\"}\n{\"type\":\"user\",\"message\":{}}\n").unwrap();
+        assert!(saved(Some(&elsewhere)), "the file is where the hook said");
+        std::fs::write(&file, b"{\"type\":\"mode\"}\n\xff\xfe\n{\"type\": \"assistant\"}").unwrap();
+        assert!(saved(None), "found without the hook, and after bytes that aren't text");
+        assert!(saved(Some(&t.join("gone.jsonl"))), "the hook's file is gone, but it's in Claude's folder");
+        // A folder where the file should be can't be read: in doubt, resume.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(saved(None), "something is there that can't be read");
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn in_doubt_a_conversation_is_resumed() {
+        let id = "0b6a5c8e-1b2c-4d3e-8f90-123456789abc";
+        let nowhere = [PathBuf::from("/no such folder")];
+        let fg = SavedFg {
+            args: format!("claude --settings /h.json --session-id {id} --model opus"),
+            agent: Some("claude".into()),
+            session_id: Some(id.into()),
+            explicit: true,
+            transcript: Some(format!("/no such folder/{id}.jsonl").into()),
+            ..Default::default()
+        };
+        assert!(unused_in(&fg, &nowhere), "its hooks said where the file would be, and it isn't");
+        assert!(!unused_in(&SavedFg { transcript: None, ..fg.clone() }, &nowhere), "hooks, but no path: it may be saved anywhere");
+        let early = SavedFg { transcript: None, explicit: false, ..fg.clone() };
+        assert!(unused_in(&early, &nowhere), "a new one, still at Claude's first question");
+        assert!(!unused_in(&SavedFg { args: format!("claude --resume {id}"), ..early.clone() }, &nowhere), "an old one, still at Claude's first question");
+        assert!(!unused_in(&SavedFg { session_id: None, ..early }, &nowhere));
+        assert!(!unused_in(&SavedFg { agent: Some("codex".into()), ..fg }, &nowhere));
+        // Saved by keeptty 0.3.2 or older: it didn't write down the path.
+        let old = format!(r#"{{"name":"claude","args":"claude --session-id {id}","agent":"claude","session_id":"{id}","id_source":"command line","children":[],"state":"idle"}}"#);
+        assert!(!unused_in(&serde_json::from_str(&old).unwrap(), &nowhere));
     }
 
     #[test]
     fn a_resumed_agent_may_do_no_more_than_before() {
         // As `ps` prints it: the quotes around the lists are gone.
-        let r = |a: &str| resume_command("claude", a, None).unwrap();
+        let r = |a: &str| resume_command("claude", a, None, false).unwrap();
         assert_eq!(
             r("claude --strict-mcp-config --setting-sources project,local --dangerously-skip-permissions --disallowedTools Bash(rm -rf:*) Bash(git push:*),Write --model opus"),
             "claude --continue --strict-mcp-config --setting-sources project,local --dangerously-skip-permissions --disallowedTools 'Bash(rm -rf:*) Bash(git push:*),Write' --model opus"

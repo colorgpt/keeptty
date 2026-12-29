@@ -1,5 +1,10 @@
 # Changes
 
+## 0.3.3 (2026-12-28)
+
+- **A Claude you never wrote to no longer quits after a restart.** Claude saves a conversation with its first message. If you had opened Claude, sent nothing, and the computer or keeptty restarted, keeptty asked for a conversation that didn't exist, and Claude ended with "No conversation found". Now it starts as a new Claude, with the same flags. Conversations with messages come back as before.
+  A Claude that was already open when you update isn't covered; one you open after that is.
+
 ## 0.3.2 (2026-12-28)
 
 - **A terminal app that quits can no longer take keeptty down with it.** Some programs, as they quit or update themselves, kill every process they started. The Claude app does this to its Terminal panel. keeptty's server counted as one of those processes, so every pane ended too. Now it belongs to no window, like tmux's.

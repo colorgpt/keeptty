@@ -2046,6 +2046,9 @@ impl Server {
                     id_source: a.map(|a| a.id_source.clone()),
                     children: a.map(|a| a.children.clone()).unwrap_or_default(),
                     state: a.and_then(|a| a.state),
+                    explicit: a.is_some_and(|a| a.explicit),
+                    // The pane's last Claude may have been another one: only this one's file.
+                    transcript: p.undo.transcript.clone().filter(|t| t.file_stem().and_then(|s| s.to_str()) == a.and_then(|a| a.session_id.as_deref())),
                 }
             });
             let old = p.restored.as_ref().filter(|_| fg.is_none());
@@ -2173,12 +2176,13 @@ impl Server {
         let mut notes = vec![format!("── keeptty restored this pane · saved {} · {} ──", hms(saved_at), tilde(&sp.cwd))];
         let mut pending = None;
         if let Some(fg) = &sp.fg {
+            let fresh = agent::claude_unused(fg);
             let cmd = sp
                 .resume
                 .as_ref()
                 .filter(|r| r.pid > 0)
                 .map(|r| agent::resume_from_argv(&r.argv))
-                .or_else(|| fg.agent.as_deref().and_then(|k| agent::resume_command(k, &fg.args, fg.session_id.as_deref())));
+                .or_else(|| fg.agent.as_deref().and_then(|k| agent::resume_command(k, &fg.args, fg.session_id.as_deref(), fresh)));
             // A Claude agent-team teammate only makes sense with its lead; the lead spawns
             // new ones. Don't bring it back on its own unless asked (Ctrl-b r).
             let teammate = fg.agent.as_deref() == Some("claude") && fg.args.contains("--agent-id");
@@ -2190,12 +2194,16 @@ impl Server {
                 }
                 (Some(kind), Some(cmd)) => {
                     let how = match (&fg.session_id, &fg.id_source) {
+                        (Some(sid), _) if fresh => format!("conversation {} had no messages yet", &sid[..8.min(sid.len())]),
                         (Some(sid), Some(src)) if !src.is_empty() => format!("conversation {} ({src})", &sid[..8.min(sid.len())]),
                         _ => "its latest conversation in this folder".into(),
                     };
                     if auto_resume {
-                        notes.push(format!("   resuming {kind}: {how}"));
+                        notes.push(if fresh { format!("   starting {kind} as a new one: {how}") } else { format!("   resuming {kind}: {how}") });
                         pending = Some(cmd);
+                    } else if fresh {
+                        notes.push(format!("   {kind} was running, with no messages yet · press Ctrl-b r to start it again"));
+                        p.rerun = Some(cmd);
                     } else {
                         notes.push(format!("   {kind} was running: {how} · press Ctrl-b r to resume"));
                         p.rerun = Some(cmd);

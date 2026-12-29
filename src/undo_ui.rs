@@ -57,7 +57,7 @@ pub struct PaneUndo {
     /// Commands it started in the background in this turn.
     left: Vec<String>,
     /// Claude's transcript, which says when you interrupted it (it runs no hook for that).
-    transcript: Option<PathBuf>,
+    pub transcript: Option<PathBuf>,
     /// You pressed Esc or Ctrl-C while it worked.
     interrupt: Option<(Instant, u64)>,
     prompt: String,
@@ -366,7 +366,10 @@ impl Server {
     /// Claude Code's hooks: the prompt, and the files its edit tools wrote.
     pub fn undo_hook(&mut self, id: u32, event: &str, data: &Value) {
         if let Some(p) = self.panes.get_mut(&id) {
-            p.undo.transcript = data["transcript_path"].as_str().map(PathBuf::from).or(p.undo.transcript.take());
+            if let Some(t) = data["transcript_path"].as_str().map(PathBuf::from).filter(|t| p.undo.transcript.as_ref() != Some(t)) {
+                p.undo.transcript = Some(t);
+                self.dirty_state = true;
+            }
             if matches!(event, "UserPromptSubmit" | "Stop") {
                 p.undo.interrupt = None;
             }
