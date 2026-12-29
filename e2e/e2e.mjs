@@ -286,6 +286,29 @@ try {
     const [after, , kept] = ids.map(last);
     check('the same after an upgrade: the unused Claude starts as a new one, the conversation resumes',
       /starting claude as a new one/.test(after) && /new conversation/.test(after) && kept.includes(`resumed conversation ${was[2]}`), after.replace(/--settings \S+/, '--settings …').slice(0, 200));
+    // ---- 7c. a Claude that is stopped before the once-a-second process check has seen it ----
+    const agent = () => panes3()[ids[0]].agent;
+    const hooked = async () => {
+      for (const t0 = Date.now(); Date.now() - t0 < 8000; await sleep(10)) if (agent()?.explicit) return agent();
+      return {};
+    };
+    k3('send', '-t', `%${ids[0]}`, 'C-c');
+    await until(() => !agent());
+    let early = false, gone = true;
+    for (let i = 0; i < 6 && !early && gone; i++) {
+      await sleep(130 * i); // another moment of that second
+      k3('send', '-t', `%${ids[0]}`, 'clear; claude', 'Enter');
+      early = (await hooked()).pid === 0;
+      k3('send', '-t', `%${ids[0]}`, 'C-c');
+      gone = await until(() => !agent(), 5000);
+    }
+    check('a Claude stopped in its first second is gone from its pane', early && gone, `early ${early} gone ${gone}`);
+    k3('send', '-t', `%${ids[0]}`, 'clear; FAKE_CLAUDE=silent claude < /dev/null > /dev/null &', 'Enter');
+    await hooked();
+    await sleep(2300); // two checks later
+    const stays = agent()?.kind === 'claude';
+    k3('send', '-t', `%${ids[0]}`, 'kill %1', 'Enter');
+    check('…one in the background stays, until it ends', stays && (await until(() => !agent(), 5000)), `stays ${stays}`);
     w3.kill();
     try { k3('kill-server'); } catch {}
   }

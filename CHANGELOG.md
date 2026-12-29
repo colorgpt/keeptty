@@ -4,6 +4,7 @@
 
 - **A Claude you never wrote to no longer quits after a restart.** Claude saves a conversation with its first message. If you had opened Claude, sent nothing, and the computer or keeptty restarted, keeptty asked for a conversation that didn't exist, and Claude ended with "No conversation found". Now it starts as a new Claude, with the same flags. Conversations with messages come back as before.
   A Claude that was already open when you update isn't covered; one you open after that is.
+- **A pane no longer shows a Claude that has ended.** If Claude was stopped within about a second of starting, its pane went on saying "claude", and search wouldn't reopen that conversation because it "is running".
 
 ## 0.3.2 (2026-12-28)
 

@@ -1529,7 +1529,13 @@ impl Server {
                         p.restored = None;
                         dirty = true;
                     }
-                    if p.agent.as_ref().is_some_and(|a| a.pid != 0) {
+                    // A Claude that ended before this check ever saw it is known only from its hooks. It
+                    // ran before `snap` was taken, so if it isn't below the shell (in the background),
+                    // it's gone. Other agents without a process speak for themselves (OSC 7501).
+                    let gone = |a: &Agent| {
+                        a.kind == "claude" && !procinfo::descendants(&snap, shell).iter().any(|d| agent::detect(&d.args) == Some("claude"))
+                    };
+                    if p.agent.as_ref().is_some_and(|a| a.pid != 0 || gone(a)) {
                         p.agent = None;
                         dirty = true;
                     }
