@@ -15,7 +15,7 @@ It works in any terminal. VS Code and the desktop app use the same plugins, but 
 
 ## How it differs from /rewind
 
-Claude Code's own `/rewind` restores files that Claude changed with its edit tools, and can rewind the conversation too. It doesn't bring back what a shell command deleted or changed. keeptty copies the whole project before and after each turn, so it does. Files you changed yourself after the turn stay as they are, and undo tells you which.
+Claude Code's own `/rewind` restores files that Claude changed with its edit tools, and can rewind the conversation too. It leaves out files that only a shell command changed or deleted. keeptty copies the whole project before and after each turn, so it does. Files you changed yourself after the turn stay as they are, and undo tells you which.
 
 ## What it needs
 

@@ -81,7 +81,7 @@ Then, in Claude Code, in any terminal:
 /keeptty:redo                take back the last undo
 ```
 
-- **It brings back what `rm`, `mv` and scripts did,** not only Claude's own edits. Claude Code's `/rewind` restores the files its edit tools changed, and the conversation; it doesn't restore what a shell command deleted.
+- **It brings back what `rm`, `mv` and scripts did,** not only Claude's own edits. Claude Code's `/rewind` restores the files its edit tools changed, and the conversation; it [leaves out files that only a shell command changed](https://code.claude.com/docs/en/checkpointing#limitations).
 - **When a turn deletes files, it says so** at the end of the turn.
 - **Your own later edits stay.** Undo tells you which files it left alone, and why.
 - **It costs no tokens.** The command never reaches the model. Claude learns with your next message which files are different now.
