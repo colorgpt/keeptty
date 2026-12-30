@@ -2,9 +2,9 @@
 
 **tmux, rebuilt for people who run many coding agents.** [Website](https://www.colorgpt.io/keeptty) · [Try it in your browser](https://www.colorgpt.io/keeptty/tutorial)
 
-[![keeptty with three agents in one terminal; one of them is marked "needs you". Select to watch the 40 second demo.](https://www.colorgpt.io/keeptty/media/poster.jpg)](https://www.colorgpt.io/keeptty)
+[![An agent deleted 6 of the project's 7 files. After /keeptty:undo, all 7 are there again. Select to watch the 15 second clip.](https://www.colorgpt.io/keeptty/media/undo-poster.jpg)](https://www.colorgpt.io/keeptty)
 
-*A 40 second demo, recorded with keeptty 0.1.0. The agents in it are scripted; keeptty is real.*
+*A 15 second clip, recorded with keeptty 0.4.0 in a plain terminal. The agent in it is scripted; the deleting and the undo are real. There's also [a 40 second demo](https://www.colorgpt.io/keeptty#demo) of keeptty surviving a crash.*
 
 keeptty is a terminal multiplexer for Claude Code, Codex, Gemini CLI, aider and friends. It runs inside the terminal you already use (iTerm2, Ghostty, kitty, WezTerm, Terminal.app, over SSH too) and keeps the tmux keys you know. What it adds:
 
