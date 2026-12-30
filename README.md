@@ -19,12 +19,18 @@ keeptty is a terminal multiplexer for Claude Code, Codex, Gemini CLI, aider and 
 ## Install
 
 ```bash
+brew install colorgpt/tap/keeptty
+```
+
+Or without Homebrew:
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/colorgpt/keeptty/main/install.sh | sh
 ```
 
-This downloads the prebuilt binary for your Mac or Linux machine from [Releases](https://github.com/colorgpt/keeptty/releases), checks its SHA-256 and puts `keeptty` in `~/.local/bin` (set `KEEPTTY_INSTALL_DIR` to put it elsewhere).
+Both get the prebuilt binary for your Mac or Linux machine from [Releases](https://github.com/colorgpt/keeptty/releases) and check its SHA-256. The script puts `keeptty` in `~/.local/bin` (set `KEEPTTY_INSTALL_DIR` to put it elsewhere). Use one or the other, so you don't end up with two copies.
 
-To update, run the same line again, then `keeptty upgrade`: your sessions move to the new version without stopping.
+To update, run `brew upgrade keeptty` or the script again, then `keeptty upgrade`: your sessions move to the new version without stopping.
 
 Or build it from source with a Rust toolchain ([rustup.rs](https://rustup.rs)):
 
