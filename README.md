@@ -1,16 +1,25 @@
 # keeptty
 
-**tmux, rebuilt for people who run many coding agents.** [Website](https://www.colorgpt.io/keeptty) · [Try it in your browser](https://www.colorgpt.io/keeptty/tutorial)
+**Undo what your coding agent did to your files.** And a terminal multiplexer, with tmux's keys, for people who run many agents. [Website](https://www.colorgpt.io/keeptty) · [Try the terminal in your browser](https://www.colorgpt.io/keeptty/tutorial)
 
 [![An agent deleted 6 of the project's 7 files. After /keeptty:undo, all 7 are there again. Select to watch the 15 second clip.](https://www.colorgpt.io/keeptty/media/undo-poster.jpg)](https://www.colorgpt.io/keeptty)
 
 *A 15 second clip, recorded with keeptty 0.4.0 in a plain terminal. The agent in it is scripted; the deleting and the undo are real. There's also [a 40 second demo](https://www.colorgpt.io/keeptty#demo) of keeptty surviving a crash.*
 
-keeptty is a terminal multiplexer for Claude Code, Codex, Gemini CLI, aider and friends. It runs inside the terminal you already use (iTerm2, Ghostty, kitty, WezTerm, Terminal.app, over SSH too) and keeps the tmux keys you know. What it adds:
+When an agent deletes or breaks your files, type `/keeptty:undo` in Claude Code. What the last turn changed in your project is put back, whatever changed it: an edit, `rm -rf`, a script. It works in the terminal you already use:
 
+```bash
+brew install colorgpt/tap/keeptty
+keeptty undo on
+```
+
+[More about undo](#undo-for-claude-code-in-any-terminal), and [installing without Homebrew](#install).
+
+keeptty is also a terminal multiplexer for Claude Code, Codex, Gemini CLI, aider and friends. It runs inside the terminal you already use (iTerm2, Ghostty, kitty, WezTerm, Terminal.app, over SSH too) and keeps the tmux keys you know. What it adds:
+
+- **It can undo any agent**, not only Claude. `Ctrl-b u` shows what each turn changed in your project, and puts it back.
 - **It never loses anything.** Every pane's output is journaled to disk as it arrives. After a crash or `kill -9`, `keeptty` brings back your sessions, layouts, folders and full scrollback, and resumes each Claude Code conversation exactly, by its session id. (It's built to do the same after a reboot, but that hasn't been tested yet.)
 - **It knows what every agent is doing.** Working, done, or waiting for you, with the question it asked. `Ctrl-b Space` jumps to the agent that has waited longest.
-- **It can undo an agent.** `Ctrl-b u` shows what each turn changed in your project, whatever changed it (an edit, `rm -rf`, a script), and puts it back. [Undo also works on its own](#undo-for-claude-code-in-any-terminal), in Claude Code in the terminal you have.
 - **It remembers.** 30 days of every pane, encrypted on disk. `keeptty search` finds text across all panes and agent conversations; `Ctrl-b t` scrubs a pane's past like a video.
 - **Agents never hold your real API keys** (Keyless): they get stand-ins, and a local relay swaps in the real key only for the host it belongs to.
 
