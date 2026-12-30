@@ -1,8 +1,8 @@
 [package]
 name = "keeptty"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
-description = "A better tmux for coding agents: a daemon that never loses your sessions, and knows what every agent is doing."
+description = "Undo what your coding agent did to your files. And tmux, rebuilt for people who run many coding agents."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/colorgpt/keeptty"
 readme = "README.md"

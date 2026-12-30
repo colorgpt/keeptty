@@ -371,7 +371,7 @@ pub fn run() -> anyhow::Result<i32> {
     let listener = UnixListener::bind(&p.sock)?;
     fs::set_permissions(&p.sock, fs::Permissions::from_mode(0o600))?;
     fs::write(&p.pid, std::process::id().to_string())?;
-    let exe = std::env::current_exe()?;
+    let exe = paths::me()?;
     shell::install(&p, &exe)?;
 
     let (tx, rx) = unbounded();

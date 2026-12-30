@@ -70,6 +70,8 @@ jobs:
         run: node e2e/team.mjs
       - name: End-to-end, M6
         run: node e2e/m6.mjs
+      - name: End-to-end, updates with Homebrew
+        run: node e2e/brew.mjs
       - name: End-to-end, Keyless
         if: runner.os == 'macOS'
         run: node e2e/keyless.mjs

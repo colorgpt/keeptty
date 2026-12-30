@@ -1,5 +1,11 @@
 # Changes
 
+## 0.4.1 (2026-12-30)
+
+- **Homebrew updates no longer cut off running agents.** `brew upgrade` deletes the version before. Open panes could still point into that version's own folder, and then undo and the "needs you" badges stopped working there until you ran `keeptty upgrade`. On a Mac this could happen from the second update on.
+  After this update, run `keeptty upgrade` once, as always. Your programs keep running.
+- `brew install colorgpt/tap/keeptty` installs keeptty. The install script still works too.
+
 ## 0.4.0 (2026-12-29)
 
 **Undo for Claude Code, in any terminal.**

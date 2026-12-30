@@ -443,7 +443,7 @@ impl Server {
                 c.send_json(json!({ "op": "suspend" }));
             }
             "customize-mode" => {
-                let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().replace('\'', "'\\''");
+                let exe = crate::paths::me().map_err(|e| e.to_string())?.to_string_lossy().replace('\'', "'\\''");
                 self.new_window(si, &crate::shell::home(), Some(format!("exec '{exe}' config edit"))).map_err(|e| e.to_string())?;
                 self.run_line(cid, "rename-window settings");
             }

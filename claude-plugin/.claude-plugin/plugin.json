@@ -1,6 +1,6 @@
 {
   "name": "keeptty",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Undo for Claude Code. /keeptty:undo puts back everything the last turn changed in your project: edits, rm -rf, scripts, subagents. Encrypted copies on your own computer.",
   "author": { "name": "ColorGPT", "url": "https://www.colorgpt.io/keeptty" },
   "homepage": "https://www.colorgpt.io/keeptty",

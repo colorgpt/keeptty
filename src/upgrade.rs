@@ -143,7 +143,7 @@ pub fn cli(args: &[String]) -> Result<i32> {
         Some(t) => PathBuf::from(t),
         None => std::env::current_exe()?,
     };
-    let to = std::fs::canonicalize(&to).unwrap_or(to);
+    let to = crate::paths::lasting(std::fs::canonicalize(&to).unwrap_or(to));
     match version_of(&to) {
         Some(v) if v == HANDOFF_VERSION => {}
         Some(v) => bail!("{} speaks handoff version {v}, the running keeptty {HANDOFF_VERSION}; restart instead: keeptty kill-server --keep", to.display()),
@@ -181,7 +181,7 @@ impl Server {
     /// The daemon side of `keeptty upgrade PATH`: checks the binary, then hands over at the end
     /// of this loop turn (after the reply has gone out).
     pub fn upgrade_cmd(&mut self, rest: &[String]) -> (i32, String) {
-        let to = rest.first().map(PathBuf::from).or_else(|| std::env::current_exe().ok());
+        let to = rest.first().map(PathBuf::from).or_else(|| crate::paths::me().ok());
         let Some(to) = to else { return (1, "which binary?".into()) };
         match version_of(&to) {
             Some(v) if v == HANDOFF_VERSION => {}

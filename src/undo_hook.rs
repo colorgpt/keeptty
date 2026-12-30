@@ -766,7 +766,7 @@ pub fn on(home: &Path) -> Result<i32> {
         put(d.join("keeptty").join(f), without.as_deref().unwrap_or(body))?;
     }
     fs::set_permissions(d.join("keeptty/hook.sh"), fs::Permissions::from_mode(0o755))?;
-    put(d.join("keeptty/keeptty.path"), &std::env::current_exe()?.to_string_lossy())?;
+    put(d.join("keeptty/keeptty.path"), &crate::paths::me()?.to_string_lossy())?;
     let list = json!({
         "name": "keeptty", "owner": { "name": "ColorGPT" },
         "plugins": [{ "name": "keeptty", "source": "./keeptty", "description": "Undo for Claude Code: /keeptty:undo" }],
