@@ -19,7 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { openWindow } from '../../proof/tools/window.mjs';
+import { openWindow } from './window.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = process.env.KEEPTTY_BIN || path.resolve(HERE, '../target/release/keeptty');
