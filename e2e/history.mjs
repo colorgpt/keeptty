@@ -19,7 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { openWindow } from './window.mjs';
+import { openWindow } from '../../proof/tools/window.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = process.env.KEEPTTY_BIN || path.resolve(HERE, '../target/release/keeptty');
@@ -263,7 +263,8 @@ try {
   // A lot of output makes the archive slow to write, so searches hit that moment.
   const gapPane = Object.keys(state().panes)[0];
   let searched = 0, missed = 0, holes = 0, moves = 0;
-  for (let round = 1; round <= 3; round++) {
+  // The move can also come before `before` is read; then this pane, quiet now, has no other, so try again.
+  for (let round = 1; moves < 3 && round <= 9; round++) {
     const mark = `gap-${round}-marker`;
     const gen = () => state().panes[gapPane].journal_gen;
     keeptty('send', '-t', `%${gapPane}`, '-l', `seq 1 150000; echo gap-${round}"-marker"`);
